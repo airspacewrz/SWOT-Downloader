@@ -20,9 +20,16 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import auth as auth_mod
+from . import aviso as aviso_mod
 from . import catalog as catalog_mod
+from . import ota as ota_mod
 from . import regions as regions_mod
 from . import search as search_mod
+from .aviso import auth as aviso_auth
+from .aviso import registry as aviso_registry
+from .aviso import tds as aviso_tds
+from .ota.manager import OtaManager
+from .ota.manifest import OtaError
 from .download import (
     DownloadManager,
     disk_free,
@@ -82,8 +89,13 @@ class AppState:
     def __init__(self, data_root: str | Path = "./SWOT_data") -> None:
         self.bus = EventBus()
         self.downloads = DownloadManager(data_root, workers=6, on_event=self.bus.publish)
+        aviso_tds.set_default_cache_dir(self.downloads.root / ".cache" / "aviso")
+        self.ota = OtaManager(self.downloads.root, on_event=self.bus.publish)
+        self.ota.set_downloads(self.downloads)
         self._catalog: list[catalog_mod.Collection] = []
         self._catalog_lock = threading.Lock()
+        self._aviso_catalog: list[aviso_registry.AvisoProduct] = []
+        self._aviso_catalog_lock = threading.Lock()
 
     # ------------------------------------------------------------ 目录
 
@@ -105,6 +117,34 @@ class AppState:
         return {
             "auth": result.to_dict(),
             "sources": auth_mod.credential_sources(),
+        }
+
+    def aviso_catalog(self, refresh: bool = False) -> list[aviso_registry.AvisoProduct]:
+        if refresh:
+            aviso_tds.TdsClient().clear_cache()
+        with self._aviso_catalog_lock:
+            if not refresh and self._aviso_catalog:
+                return self._aviso_catalog
+        products = aviso_registry.load_products(refresh=refresh, live_versions=refresh)
+        with self._aviso_catalog_lock:
+            self._aviso_catalog = products
+            return self._aviso_catalog
+
+    def aviso_auth_status(self) -> dict[str, Any]:
+        creds = aviso_auth.get_credentials()
+        if creds is None:
+            return {
+                "auth": aviso_auth.AvisoAuthResult(
+                    ok=False,
+                    kind=aviso_auth.KIND_NOCREDS,
+                    message="未配置 AVISO+ 凭据（可先匿名检索，下载前再登录）",
+                ).to_dict(),
+                "sources": aviso_auth.credential_sources(),
+            }
+        result = aviso_auth.login(interactive=False)
+        return {
+            "auth": result.to_dict(),
+            "sources": aviso_auth.credential_sources(),
         }
 
 
@@ -181,6 +221,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_events()
             elif route == "/api/regions":
                 self._send_json({"regions": regions_mod.list_regions()})
+            elif route == "/api/aviso/catalog":
+                if not aviso_mod.is_enabled():
+                    self._send_json({"error": "未找到该接口"}, 404)
+                else:
+                    self._handle_aviso_catalog(parsed)
+            elif route == "/api/aviso/auth":
+                if not aviso_mod.is_enabled():
+                    self._send_json({"error": "未找到该接口"}, 404)
+                else:
+                    self._send_json(self.state.aviso_auth_status())
+            elif route == "/api/ota/status":
+                if not ota_mod.is_enabled():
+                    self._send_json({"error": "未找到该接口"}, 404)
+                else:
+                    self._send_json(self.state.ota.status())
             else:
                 self._send_json({"error": "未找到该接口"}, 404)
         except CLIENT_GONE:
@@ -289,10 +344,23 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(result, 400)
             elif route == "/api/auth/login":
                 self._handle_auth_login(payload)
+            elif route == "/api/aviso/auth/login":
+                if not aviso_mod.is_enabled():
+                    self._send_json({"error": "未找到该接口"}, 404)
+                else:
+                    self._handle_aviso_auth_login(payload)
+            elif route == "/api/aviso/cache/clear":
+                if not aviso_mod.is_enabled():
+                    self._send_json({"error": "未找到该接口"}, 404)
+                else:
+                    removed = aviso_tds.TdsClient().clear_cache()
+                    self._send_json({"ok": True, "removed": removed})
             elif route == "/api/regions/upload":
                 self._handle_region_upload(payload)
             elif route == "/api/regions/delete":
                 self._handle_region_delete(payload)
+            elif route.startswith("/api/ota/"):
+                self._handle_ota_post(route, payload)
             else:
                 self._send_json({"error": "未找到该接口"}, 404)
         except CLIENT_GONE:
@@ -306,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
     def _build_state(self) -> dict[str, Any]:
         collections = self.state.catalog()
         snapshot = self.state.downloads.snapshot()
-        return {
+        state: dict[str, Any] = {
             "catalog": catalog_mod.summarize(collections),
             "regions": regions_mod.list_regions(),
             "patterns": search_mod.GRANULE_PATTERNS,
@@ -318,6 +386,12 @@ class Handler(BaseHTTPRequestHandler):
             "auth_sources": auth_mod.credential_sources(),
             "download_root": str(self.state.downloads.root.resolve()),
         }
+        if aviso_mod.is_enabled():
+            state["aviso_enabled"] = True
+            state["providers"] = ["podaac", "aviso"]
+            state["backends"]["aviso"] = True
+            state["aviso_auth_sources"] = aviso_auth.credential_sources()
+        return state
 
     def _handle_catalog(self, parsed: Any) -> None:
         from urllib.parse import parse_qs
@@ -353,6 +427,9 @@ class Handler(BaseHTTPRequestHandler):
             limit=int(payload.get("limit") or 200),
             include_legacy=bool(payload.get("include_legacy")),
             full=bool(payload.get("full")),
+            provider=str(payload.get("provider") or "podaac"),
+            version=str(payload.get("version") or ""),
+            use_geometry=bool(payload.get("use_geometry", True)),
         )
         if not query.collection:
             self._send_json({"error": "请先选择数据集"}, 400)
@@ -365,8 +442,10 @@ class Handler(BaseHTTPRequestHandler):
         collection = str(payload.get("collection") or "")
         force = bool(payload.get("force"))
         backend = str(payload.get("backend") or "earthaccess")
-        if backend != "earthaccess":
-            self._send_json({"error": "队列下载仅支持 earthaccess 后端"}, 400)
+        allowed = ("earthaccess", "aviso") if aviso_mod.is_enabled() else ("earthaccess",)
+        if backend not in allowed:
+            msg = "不支持的下载后端" if aviso_mod.is_enabled() else "队列下载仅支持 earthaccess 后端"
+            self._send_json({"error": msg}, 400)
             return
         if not granules:
             self._send_json({"error": "没有选中文件"}, 400)
@@ -376,6 +455,37 @@ class Handler(BaseHTTPRequestHandler):
         # 界面据此提示「跳过 N 个」，而不是假装全部加入成功。
         skipped = max(0, len(granules) - len(ids))
         self._send_json({"ok": True, "ids": ids, "count": len(ids), "skipped": skipped})
+
+    def _handle_aviso_catalog(self, parsed: Any) -> None:
+        from urllib.parse import parse_qs
+
+        refresh = parse_qs(parsed.query).get("refresh", ["0"])[0] in ("1", "true", "yes")
+        products = self.state.aviso_catalog(refresh=refresh)
+        groups = aviso_registry.group_products(products)
+        versions = sorted(
+            {v for p in products for v in p.available_versions},
+            key=aviso_registry.parse_version_tuple,
+            reverse=True,
+        )
+        self._send_json(
+            {
+                "provider": "aviso",
+                "summary": aviso_registry.summarize(products),
+                "groups": {name: [p.to_dict() for p in items] for name, items in groups.items()},
+                "versions": versions,
+                "refreshed": refresh,
+            }
+        )
+
+    def _handle_aviso_auth_login(self, payload: dict[str, Any]) -> None:
+        username = str(payload.get("username") or "").strip()
+        password = str(payload.get("password") or "")
+        if username and password:
+            persist = bool(payload.get("persist"))
+            result = aviso_auth.login_with_credentials(username, password, persist=persist)
+            self._send_json({"auth": result.to_dict(), "sources": aviso_auth.credential_sources()})
+        else:
+            self._send_json(self.state.aviso_auth_status())
 
     def _handle_auth_login(self, payload: dict[str, Any]) -> None:
         """界面登录（M5）：接受 JSON {username, password} 直接登录。
@@ -455,6 +565,62 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.state.bus.unsubscribe(q)
 
+    def _handle_ota_post(self, route: str, payload: dict[str, Any]) -> None:
+        if not ota_mod.is_enabled():
+            self._send_json({"error": "未找到该接口"}, 404)
+            return
+        try:
+            if route == "/api/ota/config":
+                self._send_json(self.state.ota.update_config(payload))
+            elif route == "/api/ota/check":
+                self._send_json(self.state.ota.check_for_updates(force=True))
+            elif route == "/api/ota/prepare":
+                if payload.get("async"):
+                    self._send_json(self.state.ota.start_prepare_async(), 202)
+                else:
+                    self._send_json(
+                        self.state.ota.download_and_prepare(force_check=bool(payload.get("force_check")))
+                    )
+            elif route == "/api/ota/apply":
+                res = self.state.ota.apply_staged_update(
+                    pause_downloads=bool(payload.get("pause_downloads"))
+                )
+                self._send_json(res, 202)
+            elif route == "/api/ota/rollback":
+                bid = str(payload.get("backup_id") or "").strip() or None
+                res = self.state.ota.rollback_to_backup(
+                    backup_id=bid,
+                    pause_downloads=bool(payload.get("pause_downloads")),
+                )
+                self._send_json(res, 202)
+            else:
+                self._send_json({"error": "未找到该接口"}, 404)
+        except OtaError as exc:
+            if exc.code == "downloads_active":
+                self._send_json(
+                    {
+                        "error": str(exc),
+                        "code": exc.code,
+                        "active_downloads": self.state.ota.status().get("active_downloads", 0),
+                    },
+                    409,
+                )
+            elif exc.code == "ota_disabled":
+                self._send_json({"error": str(exc), "code": exc.code}, 404)
+            elif exc.code in {
+                "not_found",
+                "rate_limited",
+                "network_error",
+                "http_error",
+                "download_failed",
+                "unauthorized",
+            }:
+                self._send_json({"error": str(exc), "code": exc.code}, 502)
+            else:
+                self._send_json({"error": str(exc), "code": exc.code}, 400)
+        except ValueError as exc:
+            self._send_json({"error": str(exc), "code": "invalid_input"}, 400)
+
 
 def _earthaccess_available() -> bool:
     try:
@@ -508,6 +674,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8730, data_root: str | Pa
     httpd = _QuietHTTPServer((host, port), handler)
     httpd.verbose = verbose  # type: ignore[attr-defined]
     httpd.state = state  # type: ignore[attr-defined]
+    state.ota.set_runtime_context(host=host, port=port, shutdown_cb=httpd.shutdown)
     return httpd
 
 
@@ -528,6 +695,7 @@ def serve(
     for warning in runtime_warnings():
         print(f"⚠ {warning}", flush=True)
     print("按 Ctrl+C 停止。", flush=True)
+    httpd.state.ota.start_background_check()  # type: ignore[attr-defined]
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="http://www.unidata.ucar.edu/namespaces/thredds/InvCatalog/v1.0" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.2">
+  <dataset name="l3_lr_ssh/v3_0/Basic/">
+    <catalogRef xlink:href="forward/catalog.xml" xlink:title="forward" name="forward" />
+    <catalogRef xlink:href="reproc/catalog.xml" xlink:title="reproc" name="reproc" />
+  </dataset>
+</catalog>

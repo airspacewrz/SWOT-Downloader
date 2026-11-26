@@ -14,8 +14,11 @@ import sys
 from pathlib import Path
 
 from . import auth as auth_mod
+from . import aviso as aviso_mod
 from . import catalog as catalog_mod
 from . import search as search_mod
+from .aviso import auth as aviso_auth
+from .aviso import registry as aviso_registry
 from .download import DownloadManager
 
 
@@ -42,8 +45,66 @@ class _BBoxAction(argparse.Action):
             parser.error(f"argument --bbox: 含非数字（{exc}）")
 
 
+def _resolve_cli_provider(collection: str, provider_arg: str) -> str:
+    prov = (provider_arg or "auto").lower()
+    if prov == "aviso":
+        return "aviso"
+    if prov == "podaac":
+        return "podaac"
+    if aviso_mod.is_enabled() and aviso_mod.is_aviso_collection(collection):
+        return "aviso"
+    return "podaac"
+
+
 def cmd_catalog(args: argparse.Namespace) -> int:
+    provider = (getattr(args, "provider", "podaac") or "podaac").lower()
+    if provider in ("aviso", "all") and not aviso_mod.is_enabled():
+        print("✗ AVISO+ 数据源当前已关闭（SWOT_ENABLE_AVISO=0）", file=sys.stderr)
+        return 1
+
+    if provider == "aviso":
+        products = aviso_registry.load_products(refresh=args.refresh, live_versions=args.refresh)
+        if args.json:
+            print(json.dumps(
+                {"provider": "aviso",
+                 "summary": aviso_registry.summarize(products),
+                 "collections": [p.to_dict() for p in products]},
+                ensure_ascii=False, indent=2))
+            return 0
+        print(f"AVISO+ CNES SWOT_L3_LR_SSH 产品：{len(products)} 个子产品")
+        print()
+        for p in products:
+            vers = ", ".join(aviso_registry.format_version_label(v) for v in p.available_versions)
+            print(f"  {p.short_name:<30} {p.grid:<6} 版本 [{vers}]  DOI {p.doi}")
+            print(f"      {p.name_cn} — {p.summary}")
+        return 0
+
     collections = catalog_mod.load_catalog(refresh=args.refresh)
+    if provider == "all":
+        aviso_products = aviso_registry.load_products(refresh=args.refresh, live_versions=args.refresh)
+        if args.json:
+            combined = [c.to_dict() for c in collections] + [p.to_dict() for p in aviso_products]
+            print(json.dumps(
+                {"summary": catalog_mod.summarize(collections),
+                 "aviso_summary": aviso_registry.summarize(aviso_products),
+                 "collections": combined},
+                ensure_ascii=False, indent=2))
+            return 0
+        summary = catalog_mod.summarize(collections)
+        print(f"PO.DAAC 在线 SWOT 集合：{summary['total']} 个（现行 {summary['current']} · 遗留 {summary['legacy']}）")
+        print(f"AVISO+ CNES 海洋 L3 产品：{len(aviso_products)} 个子产品")
+        print()
+        for p in aviso_products:
+            print(f"  [AVISO+] {p.short_name:<30} {p.grid:<6} {p.name_cn}")
+        print()
+        for group, items in catalog_mod.group_collections(collections).items():
+            print(f"── {group} ({len(items)}) ──")
+            for c in items:
+                flag = "遗留" if c.legacy else "现行"
+                print(f"  {c.short_name:<42} {flag:<4} {c.name_cn}")
+            print()
+        return 0
+
     if args.json:
         print(json.dumps(
             {"summary": catalog_mod.summarize(collections),
@@ -67,7 +128,8 @@ def cmd_catalog(args: argparse.Namespace) -> int:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    collections = catalog_mod.load_catalog()
+    prov = _resolve_cli_provider(args.collection, getattr(args, "provider", "auto"))
+    collections = None if prov == "aviso" else catalog_mod.load_catalog()
     query = search_mod.SearchQuery(
         collection=args.collection,
         bbox=args.bbox,
@@ -76,6 +138,9 @@ def cmd_search(args: argparse.Namespace) -> int:
         granule_pattern=args.pattern or "",
         limit=args.limit,
         include_legacy=args.legacy,
+        provider=prov,
+        version=getattr(args, "version", "") or "",
+        use_geometry=not bool(getattr(args, "no_geometry", False)),
     )
     result = search_mod.search(query, collections)
     if result.error:
@@ -115,7 +180,8 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_download(args: argparse.Namespace) -> int:
-    collections = catalog_mod.load_catalog()
+    prov = _resolve_cli_provider(args.collection, getattr(args, "provider", "auto"))
+    collections = None if prov == "aviso" else catalog_mod.load_catalog()
     query = search_mod.SearchQuery(
         collection=args.collection,
         bbox=args.bbox,
@@ -123,6 +189,9 @@ def cmd_download(args: argparse.Namespace) -> int:
         end=args.end or "",
         granule_pattern=args.pattern or "",
         limit=args.limit,
+        provider=prov,
+        version=getattr(args, "version", "") or "",
+        use_geometry=not bool(getattr(args, "no_geometry", False)),
     )
     result = search_mod.search(query, collections)
     if result.error:
@@ -135,8 +204,9 @@ def cmd_download(args: argparse.Namespace) -> int:
     chosen = result.granules[: args.limit] if args.limit > 0 else result.granules
     print(f"准备下载 {len(chosen)} 个文件 → {Path(args.output).absolute()}")
 
+    backend = "aviso" if prov == "aviso" else "earthaccess"
     manager = DownloadManager(args.output, workers=args.workers)
-    manager.enqueue([g.to_dict() for g in chosen], result.resolved_collection)
+    manager.enqueue([g.to_dict() for g in chosen], result.resolved_collection, backend=backend)
     total = sum(g.size_mb for g in chosen)
     print(f"已入队 {len(chosen)} 个文件，合计约 {total / 1024:.2f} GB")
     print("按 Ctrl+C 停止。")
@@ -165,6 +235,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_auth(args: argparse.Namespace) -> int:
+    if (getattr(args, "provider", "podaac") or "podaac").lower() == "aviso":
+        if not aviso_mod.is_enabled():
+            print("✗ AVISO+ 数据源当前已关闭（SWOT_ENABLE_AVISO=0）", file=sys.stderr)
+            return 1
+        result = aviso_auth.login(interactive=True, persist=True)
+        print(("✓ " if result.ok else "✗ ") + (result.message or ""))
+        print("\nAVISO+ 凭据来源：")
+        for s in aviso_auth.credential_sources():
+            mark = "✓" if s["available"] else "·"
+            print(f"  {mark} {s['label']} — {s['detail']}")
+        return 0 if result.ok else 1
+
     result = auth_mod.login(interactive=True)
     print(("✓ " if result.ok else "✗ ") + (result.message or ""))
     print("\n凭据来源：")
@@ -174,20 +256,149 @@ def cmd_auth(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+_APP_ROOT = Path(__file__).resolve().parents[1]
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    import subprocess
+    from . import ota as ota_mod
+    from .ota.installer import apply_payload_dir, create_backup, list_backups, restore_backup, safe_extract_zip
+    from .ota.manager import OtaManager
+    from .ota.manifest import OtaError
+
+    if not ota_mod.is_enabled():
+        print("✗ OTA 更新功能当前已关闭（SWOT_ENABLE_OTA=0）", file=sys.stderr)
+        return 1
+
+    data_root = Path(getattr(args, "output", "./SWOT_data") or "./SWOT_data").expanduser().resolve()
+    app_root = Path(_APP_ROOT)
+    mgr = OtaManager(data_root, app_root=app_root)
+
+    try:
+        patch: dict[str, Any] = {}
+        repo = (getattr(args, "repo", "") or "").strip()
+        url = (getattr(args, "url", "") or "").strip()
+        if repo:
+            patch["source_mode"] = "github"
+            patch["github_repo"] = repo
+        if url:
+            patch["source_mode"] = "manifest"
+            patch["manifest_url"] = url
+        if patch:
+            mgr.update_config(patch)
+
+        if getattr(args, "list_backups", False):
+            backups = list_backups(mgr.backups_root)
+            if getattr(args, "json", False):
+                print(json.dumps(backups, ensure_ascii=False, indent=2))
+                return 0
+            if not backups:
+                print("暂无本地回滚备份。")
+                return 0
+            for b in backups:
+                print(f"{b['id']}\tv{b['version']}\t-> v{b.get('target_version') or '-'}\t{b['created_at']}")
+            return 0
+
+        if getattr(args, "rollback", False):
+            backups = list_backups(mgr.backups_root)
+            if not backups:
+                print("✗ 未找到可用的回滚备份", file=sys.stderr)
+                return 1
+            bid = (getattr(args, "backup_id", "") or "").strip()
+            chosen = next((b for b in backups if b["id"] == bid), backups[0]) if bid else backups[0]
+            if bid and chosen["id"] != bid:
+                print(f"✗ 未找到指定备份: {bid}", file=sys.stderr)
+                return 1
+            if not getattr(args, "yes", False):
+                ans = input(f"确认回滚至备份 {chosen['id']}（v{chosen['version']}）？[y/N] ").strip().lower()
+                if ans not in {"y", "yes"}:
+                    print("已取消回滚。")
+                    return 0
+            restored = restore_backup(chosen["path"], app_root)
+            print(f"✓ 已从备份 {chosen['id']} 恢复至 v{restored}")
+            return 0
+
+        status = mgr.check_for_updates(force=True)
+        if getattr(args, "json", False) and not getattr(args, "apply", False):
+            print(json.dumps(status, ensure_ascii=False, indent=2))
+            return 0
+
+        cur_ver = status["version"]
+        rel = status.get("latest_release") or {}
+        if not status.get("update_available"):
+            print(f"✓ 当前版本 v{cur_ver} 已是最新。")
+            return 0
+
+        print(f"发现新版本：v{cur_ver} -> v{rel.get('version')}（来源：{rel.get('source')}）")
+        if rel.get("notes"):
+            print(f"更新说明：\n{rel['notes']}\n")
+
+        if not getattr(args, "apply", False):
+            return 0
+
+        if not status.get("compatible", True):
+            print(f"✗ 环境不兼容：{status.get('compat_error')}", file=sys.stderr)
+            return 1
+
+        if not getattr(args, "yes", False):
+            ans = input(f"确认下载并安装 v{rel.get('version')}？[y/N] ").strip().lower()
+            if ans not in {"y", "yes"}:
+                print("已取消更新。")
+                return 0
+
+        prep = mgr.download_and_prepare(force_check=False)
+        target_ver = prep["staged_version"]
+        stage_dir = mgr.staging_root / target_ver
+        zip_path = mgr.downloads_root / f"swot-{target_ver}.zip"
+        payload_dir = safe_extract_zip(zip_path, stage_dir)
+
+        backup = create_backup(app_root, mgr.backups_root, current_version=cur_ver, target_version=target_ver, keep=3)
+        try:
+            apply_payload_dir(payload_dir, app_root)
+            probe = subprocess.run(
+                [sys.executable, "-c", "import swot_tool; print(swot_tool.__version__)"],
+                cwd=str(app_root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if probe.returncode != 0 or probe.stdout.strip() != target_ver:
+                raise RuntimeError(f"新版本自检失败 (rc={probe.returncode}, out={probe.stdout.strip()!r})")
+        except Exception as exc:
+            restore_backup(backup["path"], app_root)
+            print(f"✗ 安装失败并已自动回滚至 v{cur_ver}：{exc}", file=sys.stderr)
+            return 1
+
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "from": cur_ver, "version": target_ver, "backup_id": backup["id"]}, ensure_ascii=False, indent=2))
+        else:
+            print(f"✓ 已完成升级：v{cur_ver} -> v{target_ver}（已保留备份 {backup['id']}）")
+        return 0
+    except (OtaError, ValueError) as exc:
+        print(f"✗ OTA 错误：{exc}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="swot_tool",
-        description="SWOT 数据集检索与下载工具（NASA PO.DAAC）",
+        description="SWOT 数据集检索与下载工具（NASA PO.DAAC / CNES AVISO+）",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    c = sub.add_parser("catalog", help="列出 PO.DAAC 上的 SWOT 数据集")
-    c.add_argument("--refresh", action="store_true", help="从 CMR 实时刷新目录")
+    c = sub.add_parser("catalog", help="列出 SWOT 数据集目录")
+    c.add_argument("--provider", choices=["podaac", "aviso", "all"], default="podaac",
+                   help="数据源（默认 podaac）")
+    c.add_argument("--refresh", action="store_true", help="实时刷新目录")
     c.add_argument("--json", action="store_true", help="以 JSON 输出")
     c.set_defaults(func=cmd_catalog)
 
     s = sub.add_parser("search", help="检索 granule")
     s.add_argument("-c", "--collection", required=True, help="集合短名")
+    s.add_argument("--provider", choices=["auto", "podaac", "aviso"], default="auto",
+                   help="数据源（auto 按 SWOT_L3_LR_SSH* 自动识别）")
+    s.add_argument("--version", default="", help="AVISO+ 版本目录（如 v3_0 / v2_0_1）")
+    s.add_argument("--no-geometry", action="store_true", help="AVISO+ 关闭轨道几何空间过滤")
     s.add_argument("--bbox", action=_BBoxAction, nargs="+", metavar="W S E N",
                    help="西经 南纬 东经 北纬（也接受逗号串）")
     s.add_argument("--start", help="开始日期 YYYY-MM-DD")
@@ -201,6 +412,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("download", help="检索并下载")
     d.add_argument("-c", "--collection", required=True)
+    d.add_argument("--provider", choices=["auto", "podaac", "aviso"], default="auto",
+                   help="数据源（auto 按 SWOT_L3_LR_SSH* 自动识别）")
+    d.add_argument("--version", default="", help="AVISO+ 版本目录（如 v3_0 / v2_0_1）")
+    d.add_argument("--no-geometry", action="store_true", help="AVISO+ 关闭轨道几何空间过滤")
     d.add_argument("--bbox", action=_BBoxAction, nargs="+", metavar="W S E N",
                    help="西经 南纬 东经 北纬（也接受逗号串）")
     d.add_argument("--start")
@@ -218,8 +433,23 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     v.set_defaults(func=cmd_serve)
 
-    a = sub.add_parser("auth", help="检查 Earthdata 登录状态")
+    a = sub.add_parser("auth", help="检查或配置登录状态")
+    a.add_argument("--provider", choices=["podaac", "aviso"], default="podaac",
+                   help="凭据体系（podaac / aviso）")
     a.set_defaults(func=cmd_auth)
+
+    u = sub.add_parser("update", help="检查、下载安装或回滚 SWOT 控制台版本")
+    u.add_argument("--check", action="store_true", help="检查远端是否有新版本")
+    u.add_argument("--apply", action="store_true", help="下载校验并应用更新")
+    u.add_argument("--rollback", action="store_true", help="从本地备份回滚")
+    u.add_argument("--list-backups", action="store_true", help="列出本地回滚备份")
+    u.add_argument("--backup-id", default="", help="指定回滚备份 ID")
+    u.add_argument("--repo", default="", help="指定 GitHub 仓库（owner/repo）")
+    u.add_argument("--url", default="", help="指定自定义 HTTPS Manifest URL")
+    u.add_argument("-o", "--output", default="./SWOT_data", help="数据目录（含 .ota 配置与备份）")
+    u.add_argument("-y", "--yes", action="store_true", help="跳过交互确认直接执行")
+    u.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    u.set_defaults(func=cmd_update)
 
     return p
 

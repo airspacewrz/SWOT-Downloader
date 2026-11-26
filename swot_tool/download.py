@@ -118,6 +118,15 @@ class DownloadManager:
         self._order: list[str] = []
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="swot-dl")
+        # AVISO+ 官方要求同时连接控制在 1–2 个：使用独立线程池与信号量硬隔离
+        raw_aviso_workers = int(os.environ.get("AVISO_MAX_WORKERS") or 2)
+        self._aviso_workers = max(1, min(raw_aviso_workers, 2))
+        self._aviso_pool = ThreadPoolExecutor(
+            max_workers=self._aviso_workers,
+            thread_name_prefix="aviso-dl",
+        )
+        self._aviso_sem = threading.Semaphore(self._aviso_workers)
+        self._manifest_lock = threading.Lock()
         self._counter = 0
         # 取消代际号：cancel_all() 递增；任务只在「自身代际 == 当前代际」时继续。
         # 新入队任务天然携带最新代际，不受历史取消影响（M3/D1 修复）。
@@ -258,7 +267,12 @@ class DownloadManager:
             self._run_seq += 1
             token = self._run_seq
             self._run_token[task_id] = token
-        self._pool.submit(self._run_earthaccess, task_id, force, token)
+            task = self._tasks.get(task_id)
+            backend = task.backend if task is not None else "earthaccess"
+        if backend == "aviso":
+            self._aviso_pool.submit(self._run_aviso, task_id, force, token)
+        else:
+            self._pool.submit(self._run_earthaccess, task_id, force, token)
 
     def _run_earthaccess(self, task_id: str, force: bool, token: int | None = None) -> None:
         if token is not None and self._run_token.get(task_id) != token:
@@ -476,6 +490,209 @@ class DownloadManager:
             verified=verified,
         )
 
+    def _record_aviso_manifest(self, path: Path, sha256: str, size_bytes: int, url: str) -> None:
+        """把已完成 AVISO 文件的本地 SHA-256 写入 ``aviso_manifest.json``，供事后完整性巡检。"""
+        manifest_path = self.root / "aviso_manifest.json"
+        with self._manifest_lock:
+            try:
+                data: dict[str, Any] = {"files": {}}
+                if manifest_path.exists():
+                    loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("files"), dict):
+                        data = loaded
+                data["files"][path.name] = {
+                    "path": str(path),
+                    "sha256": sha256,
+                    "size_bytes": size_bytes,
+                    "url": url,
+                    "updated_at": time.time(),
+                }
+                self.root.mkdir(parents=True, exist_ok=True)
+                tmp = manifest_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(manifest_path)
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                pass
+
+    def _run_aviso(self, task_id: str, force: bool, token: int | None = None) -> None:
+        """AVISO+ TDS 下载 worker（HTTP Basic Auth + <=2 并发 + Range 续传 + 长度校验）。"""
+        if token is not None and self._run_token.get(task_id) != token:
+            return
+        task = self._tasks.get(task_id)
+        if task is None:
+            return
+        if task.cancel_gen != self._cancel_gen or task.status == STATUS_CANCELLED:
+            self._finish(task_id, STATUS_CANCELLED, "已取消")
+            return
+        if task.status == STATUS_PAUSED and not task.pause_requested:
+            return
+
+        from .aviso import auth as aviso_auth  # noqa: PLC0415
+        from .aviso import http as aviso_http  # noqa: PLC0415
+
+        creds = aviso_auth.get_credentials()
+        if creds is None:
+            self._finish(task_id, STATUS_ERROR, "AVISO+ 未登录：请先点击顶栏凭据配置 AVISO+ 账号")
+            return
+        username, password, _ = creds
+
+        source: str = task.url or task.granule_ur
+        if not source.startswith("http"):
+            self._finish(task_id, STATUS_ERROR, "缺少 AVISO+ 下载地址")
+            return
+
+        target_dir = self.root / task.collection
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        filename = source.rsplit("/", 1)[-1].split("?")[0]
+        filename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        if not filename or filename in (".", "..") or ".." in filename:
+            filename = f"download_{task_id}.nc"
+        target_path = target_dir / filename
+
+        self._start(task_id, "连接 AVISO+ TDS…")
+        session = aviso_http.AvisoSession(username, password)
+        tmp_path = target_path.with_suffix(target_path.suffix + ".part")
+
+        with self._aviso_sem:
+            if token is not None and self._run_token.get(task_id) != token:
+                return
+            if task.cancel_gen != self._cancel_gen or task.status == STATUS_CANCELLED:
+                self._finish(task_id, STATUS_CANCELLED, "已取消")
+                return
+            if task.status == STATUS_PAUSED:
+                return
+
+            if target_path.exists() and not force:
+                existing_mb = target_path.stat().st_size / (1024 * 1024)
+                verdict = self._is_complete(task, target_path, session, source)
+                if verdict:
+                    self._finish(
+                        task_id, STATUS_DONE, f"已存在，跳过 · {existing_mb:.1f} MB（{verdict}）",
+                        path=str(target_path), received_mb=existing_mb, verified=True,
+                    )
+                    return
+
+            self._update(task_id, status=STATUS_RUNNING, message="下载中")
+
+            downloaded_ok = False
+            last_err = ""
+            retry_note = ""
+            resume_note = ""
+            expected_total = 0
+
+            for attempt in range(3):
+                if task.status == STATUS_PAUSED:
+                    return
+                if task.pause_requested:
+                    task.pause_requested = False
+                    self._update(task_id, status=STATUS_PAUSED, speed_mbps=0.0,
+                                 message=f"已暂停 · 已下载 {task.received_mb:.1f} MB，可继续")
+                    self.save_state()
+                    return
+                if attempt:
+                    wait = (2, 5)[min(attempt - 1, 1)]
+                    self._update(task_id, message=f"下载失败，{wait}s 后重试（第 {attempt + 1}/3 次）")
+                    time.sleep(wait)
+                    retry_note = f" · 重试 {attempt} 次后成功"
+
+                def _cancelled() -> bool:
+                    return (task.cancel_gen != self._cancel_gen
+                            or task.status in (STATUS_CANCELLED, STATUS_PAUSED)
+                            or task.pause_requested
+                            or (token is not None and self._run_token.get(task_id) != token))
+
+                speed_win = {"t": 0.0, "bytes": 0, "ema": 0.0}
+                emit_win = {"t": 0.0}
+
+                def _progress(received: int) -> None:
+                    now = time.time()
+                    if not speed_win["t"]:
+                        speed_win["t"], speed_win["bytes"] = now, received
+                    dt = now - speed_win["t"]
+                    if dt >= 0.5:
+                        inst = (received - speed_win["bytes"]) / dt / (1024 * 1024)
+                        prev = speed_win["ema"]
+                        speed_win["ema"] = inst if prev <= 0 else prev * 0.65 + inst * 0.35
+                        speed_win["t"], speed_win["bytes"] = now, received
+                        emit_win["t"] = now
+                        self._update(task_id, received_mb=received / (1024 * 1024),
+                                     speed_mbps=max(0.0, speed_win["ema"]))
+                    elif now - emit_win["t"] >= 0.25:
+                        emit_win["t"] = now
+                        self._update(task_id, received_mb=received / (1024 * 1024))
+
+                try:
+                    received, total, resumed_from = _download_to_file(
+                        session, source, tmp_path, cancel_check=_cancelled, on_progress=_progress
+                    )
+                    if total and received != total:
+                        raise RuntimeError(f"下载不完整：{received}/{total} 字节")
+                    expected_total = total
+                    if resumed_from:
+                        resume_note = f" · 断点续传（从 {resumed_from / (1024 * 1024):.1f} MB 继续）"
+                    tmp_path.replace(target_path)
+                    downloaded_ok = True
+                    break
+                except DownloadCancelled:
+                    if token is not None and self._run_token.get(task_id) != token:
+                        return
+                    if task.pause_requested or task.status == STATUS_PAUSED:
+                        task.pause_requested = False
+                        self._update(task_id, status=STATUS_PAUSED, speed_mbps=0.0,
+                                     message=f"已暂停 · 已下载 {task.received_mb:.1f} MB，可继续")
+                        self.save_state()
+                        return
+                    tmp_path.unlink(missing_ok=True)
+                    self._finish(task_id, STATUS_CANCELLED, "已取消")
+                    return
+                except HttpStatusError as exc:
+                    if exc.status == 401:
+                        last_err = "AVISO+ 凭据无效，请重新登录"
+                    elif exc.status == 403:
+                        last_err = "当前 AVISO+ 账号未订阅 L3_LR_SSH，请到 AVISO+ 注册页勾选产品"
+                    elif exc.status == 404:
+                        last_err = "AVISO+ 文件不存在或当前账号未订阅（HTTP 404）"
+                    else:
+                        last_err = str(exc)
+                    if exc.status < 500 and exc.status != 429:
+                        self._finish(task_id, STATUS_ERROR, last_err)
+                        return
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    last_err = str(exc)
+                    continue
+
+        if not downloaded_ok:
+            self._finish(task_id, STATUS_ERROR, f"下载失败：{last_err}")
+            return
+
+        size_bytes = 0
+        downloaded_mb = 0.0
+        try:
+            size_bytes = target_path.stat().st_size
+            downloaded_mb = size_bytes / (1024 * 1024)
+        except OSError:
+            pass
+
+        # AVISO 不提供官方 MD5：以 Content-Length 校验为准，同时计算本地 SHA-256 写入清单
+        verified = bool(expected_total and size_bytes == expected_total)
+        sha256 = _checksum_file(target_path, "sha256")
+        if sha256:
+            self._record_aviso_manifest(target_path, sha256, size_bytes, source)
+        len_note = " · 长度校验" if verified else ""
+
+        self._finish(
+            task_id,
+            STATUS_DONE,
+            f"完成 · {downloaded_mb:.1f} MB{len_note}{resume_note}{retry_note}",
+            path=str(target_path),
+            received_mb=downloaded_mb,
+            checksum=sha256,
+            checksum_algo="SHA256" if sha256 else "",
+            verified=verified,
+        )
+
     # -------------------------------------------------------------- 持久化（M9）
 
     STATE_LIMIT = 200  # 状态文件保留的最近任务数
@@ -522,6 +739,7 @@ class DownloadManager:
                     title=str(item.get("title") or ""),
                     collection=str(item.get("collection") or ""),
                     size_mb=float(item.get("size_mb") or 0.0),
+                    backend=str(item.get("backend") or "earthaccess"),
                     checksum=str(item.get("checksum") or ""),
                     checksum_algo=str(item.get("checksum_algo") or ""),
                     url=str(item.get("url") or ""),
@@ -860,6 +1078,7 @@ class DownloadManager:
         self._cancel_gen += 1
         self._cancel.set()  # 兜底信号，语义已由代际号接管
         self._pool.shutdown(wait=False, cancel_futures=True)
+        self._aviso_pool.shutdown(wait=False, cancel_futures=True)
 
     # -------------------------------------------------------------- 内部
 

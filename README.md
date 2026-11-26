@@ -187,7 +187,50 @@ run.py                Web 控制台启动入口
 * **自定义分辨率产品**：Raster 产品的自定义重采样需要 Earthdata Search 的 on-demand 功能，本工具暂未接入。
 * **MD5 校验开关**：CMR 快速通道不返回 granule 的 MD5，需要文件哈希校验时请勾选「完整元数据」（走 earthaccess UMM 通道，耗时更长）。
 * **CMR 通配符限制**：CMR 的 `granule_name` 参数不接受单独的 `*`（会返回 HTTP 400），本工具在 `SearchQuery.effective_pattern()` 中统一将纯 `*` 或空白模式归一化为不筛选。
-* **PO.DAAC 托管边界**：NASA PO.DAAC 托管全部 L1B / L2 / L4 及定轨辅助 SWOT 数据（无官方 L3 SWOT 集合），全球网格化 **L3 海面高度产品（`SWOT_L3_LR_SSH`）** 由法国 **CNES AVISO+** 独立发布，不在本工具目录中。
+* **PO.DAAC 托管边界**：NASA PO.DAAC 托管全部 L1B / L2 / L4 及定轨辅助 SWOT 数据；CNES/AVISO+ 发布的海洋 **L3 海面高度产品（`SWOT_L3_LR_SSH`）** 现已作为并列数据源接入本工具（见下节）。
+
+---
+
+## AVISO+ 海洋 L3 产品
+
+本工具现已并列集成法国 **CNES AVISO+** 的 `SWOT_L3_LR_SSH`（v3.0 / v2.0.1）四个子产品，检索与下载路径均与现有 NASA PO.DAAC 隔离，设置环境变量 `SWOT_ENABLE_AVISO=0` 即可即时回滚到纯 PO.DAAC 模式。
+
+| 子产品 | 网格 | 说明 | DOI |
+| --- | --- | --- | --- |
+| `SWOT_L3_LR_SSH_Basic` | 2 km | 仅 SSHA + MDT（轻量，< 4 MB） | `10.24400/527896/A01-2023.017` |
+| `SWOT_L3_LR_SSH_Expert` | 2 km | 含 sigma0、MSS、地转流与质量标志（< 12 MB） | `10.24400/527896/A01-2023.018` |
+| `SWOT_L3_LR_SSH_Technical` | 2 km | 附加定标参数与替代改正解（仅 v3.0 起，< 12 MB） | `10.24400/527896/A01-2025.009` |
+| `SWOT_L3_LR_SSH_Unsmoothed` | 250 m | 250 m 原生分辨率（< 120 MB） | `10.24400/527896/A01-2024.003` |
+
+### 凭据、限流与校验说明
+
+* **检索匿名、下载鉴权**：AVISO+ TDS 的目录 XML 可匿名读取（无需账号即可浏览版本与覆盖矩阵）；文件下载走 HTTP Basic 认证，请在顶栏「凭据 → AVISO+」登录，或设置 `AVISO_USERNAME` / `AVISO_PASSWORD` 环境变量，或在 netrc 中写入 `machine tds-odatis.aviso.altimetry.fr`。使用前需先在 [AVISO+ 官网](https://www.aviso.altimetry.fr/) 注册账号并勾选订阅 `SWOT L3_LR_SSH`。
+* **空间过滤口径**：AVISO+ TDS 目录本身不附带逐文件包围盒，默认基于内置 SWOT 轨道几何足迹表（Science 584 轨 / CalVal 28 轨）按多边形相交过滤，界面提供一键开关。
+* **并发与校验**：遵循 AVISO+ 带宽公约，AVISO+ 下载队列采用独立线程池，并发上限强制 ≤ 2（可通过 `AVISO_MAX_WORKERS=1` 或 `2` 调整）；AVISO+ 不提供官方 MD5 校验和，下载完成按 `Content-Length` 校验，并自动将本地 SHA-256 记录至 `SWOT_data/aviso_manifest.json`。
+
+### AVISO+ 命令行用法
+
+```bash
+# 查看 AVISO+ L3 产品目录
+python -m swot_tool catalog --provider aviso
+
+# 检索（SWOT_L3_LR_SSH* 自动识别为 AVISO+，也可显式 --provider aviso）
+python -m swot_tool search -c SWOT_L3_LR_SSH_Basic \
+    --bbox 105 5 122 24 --start 2024-01-01 --end 2024-01-31
+
+# 下载（独立 <=2 并发，支持断点续传）
+python -m swot_tool download -c SWOT_L3_LR_SSH_Expert \
+    --bbox 105 5 122 24 --start 2024-01-01 --end 2024-01-31 -o ./SWOT_data
+
+# 配置或验证 AVISO+ 凭据
+python -m swot_tool auth --provider aviso
+```
+
+### 引用与许可
+
+> The SWOT L3_LR_SSH product, derived from the L2 SWOT KaRIn low rate ocean data products (NASA/JPL and CNES), is produced and made freely available by AVISO and DUACS teams as part of the DESMOS Science Team project.
+
+许可协议：AVISO+ standard license agreement（注册后免费用于科研）。
 
 ---
 
@@ -197,3 +240,42 @@ run.py                Web 控制台启动入口
 * 任务主页：https://swot.jpl.nasa.gov/
 * PO.DAAC：https://podaac.jpl.nasa.gov/SWOT
 * 21 天重复周期说明：https://swot.jpl.nasa.gov/mission/swath-coverage/
+
+---
+
+## OTA 远程升级与发版指南
+
+控制台内置纯标准库 OTA（Over-The-Air）安全自升级机制，同时支持 **GitHub Releases**（`owner/repo`）与 **自定义静态 HTTPS `ota-manifest.json`** 双更新源。
+
+### 安全与自愈机制
+
+* **传输与包完整性校验**：生产环境强制 HTTPS 更新源，下载过程中流式计算 **SHA-256** 校验和并防御 ZIP 路径穿越（Zip-Slip）与符号链接攻击。
+* **用户数据零污染隔离**：升级替换、全量备份与回滚过程严格绕开 `SWOT_data/`、`regions/uploads/`、`.venv*/` 与 `.git/`，绝不覆盖历史下载清单、登录凭据或上传研究区。
+* **活跃下载保护**：存在队列中或执行中的下载任务时，触发安装重启会拦截提示并先安全暂停全部下载。
+* **独立辅助进程与失败自动回滚**：安装阶段默认保留最近 **3 份**完整版本备份，由独立脱离进程 `scripts/ota_apply_helper.py` 等待旧进程与端口释放后完成覆盖并重启服务；若新版本健康检查失败，将自动还原备份并恢复旧版本服务，亦可在网页顶栏或命令行手动选择任意保留备份回滚。
+
+### Web 界面与命令行用法
+
+* **Web 控制台**：点击顶栏右侧版本号芯片即可配置更新源、手动检查更新、下载暂存包、确认重启安装或选择本地备份回滚。若通过 `SWOT_ENABLE_OTA=0` 启动，所有 `/api/ota/*` 接口返回 404 且自动隐藏该入口。
+* **私有仓库鉴权**：只从环境变量 `SWOT_OTA_TOKEN`（或 `GITHUB_TOKEN`）读取令牌，绝不写入配置文件或下发前端。
+
+```bash
+# 检查指定 GitHub 仓库或自定义 Manifest 是否有新版本
+python -m swot_tool update --check --repo <owner>/<repo>
+python -m swot_tool update --check --url https://example.com/ota-manifest.json
+
+# 下载校验并应用更新（或加 --yes 跳过确认）
+python -m swot_tool update --apply
+
+# 查看保留的本地备份并回滚
+python -m swot_tool update --list-backups
+python -m swot_tool update --rollback
+```
+
+### 一键制作 OTA 发行包
+
+发版前只需运行打包脚本，即可在 `dist/` 生成 `swot-console-<ver>.zip`、`.sha256` 与 `ota-manifest.json`，上传至 GitHub Release 或静态 HTTPS 目录即可：
+
+```bash
+python scripts/build_ota_release.py --repo <owner>/<repo> --notes "本次更新说明"
+```

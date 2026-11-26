@@ -122,20 +122,101 @@
           <button class="theme-item" role="menuitem" data-theme-key="azure"><i class="theme-dot" style="--dot:#6CB6FF"></i><span class="theme-name">天蓝</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
         </div>
       </div>
+      <div class="ota-wrap" id="otaWrap" hidden>
+        <button type="button" class="auth-chip ota-chip" id="otaChip" title="软件版本与 OTA 远程升级" aria-haspopup="dialog" aria-expanded="false">
+          <span class="auth-dot ota-dot" id="otaDot" aria-hidden="true"></span>
+          <span class="mono" id="otaChipVer">v1.0.0</span>
+          <span class="ota-chip-tag" id="otaChipTag" hidden>有更新</span>
+        </button>
+        <div class="ota-pop" id="otaPop" role="dialog" aria-label="软件更新与版本回滚" hidden>
+          <div class="ota-head">
+            <div>
+              <strong id="otaPopTitle">SWOT 控制台 v1.0.0</strong>
+              <div class="ota-sub" id="otaPopSub">未配置更新源</div>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" id="otaCheckBtn">检查更新</button>
+          </div>
+          <div class="ota-alert" id="otaAlert" hidden></div>
+          <div class="ota-release" id="otaReleaseBox" hidden>
+            <div class="ota-rel-head">
+              <strong id="otaRelVer"></strong>
+              <span class="mono ota-rel-meta" id="otaRelMeta"></span>
+            </div>
+            <pre class="ota-notes" id="otaRelNotes"></pre>
+            <div class="ota-prog" id="otaProgWrap" hidden>
+              <div class="ota-prog-bar"><i id="otaProgFill" style="width:0%"></i></div>
+              <span class="mono ota-prog-txt" id="otaProgTxt">0%</span>
+            </div>
+            <div class="ota-rel-actions">
+              <button type="button" class="btn btn-sm btn-primary" id="otaPrepareBtn">下载并校验</button>
+              <button type="button" class="btn btn-sm btn-primary" id="otaApplyBtn" hidden>确认安装并重启</button>
+            </div>
+          </div>
+          <details class="ota-details" id="otaSourceDetails">
+            <summary>更新源设置</summary>
+            <div class="ota-form">
+              <label class="ota-lbl">
+                <span>更新源模式</span>
+                <select id="otaSourceMode">
+                  <option value="github">GitHub Releases（推荐）</option>
+                  <option value="manifest">自定义 HTTPS Manifest</option>
+                  <option value="disabled">暂禁用检查</option>
+                </select>
+              </label>
+              <label class="ota-lbl" id="otaRepoRow">
+                <span>GitHub 仓库（owner/repo）</span>
+                <input type="text" id="otaGithubRepo" placeholder="例如 yourname/swot-console" autocomplete="off">
+              </label>
+              <label class="ota-lbl" id="otaUrlRow" hidden>
+                <span>Manifest HTTPS 地址</span>
+                <input type="url" id="otaManifestUrl" placeholder="https://example.com/ota-manifest.json" autocomplete="off">
+              </label>
+              <div class="ota-chk-row">
+                <label class="ota-chk"><input type="checkbox" id="otaAutoCheck"> 启动时静默检查更新</label>
+                <label class="ota-chk"><input type="checkbox" id="otaAllowPre"> 接收预发布版</label>
+              </div>
+              <div class="ota-form-actions">
+                <span class="ota-hint">私有仓库令牌仅通过环境变量 SWOT_OTA_TOKEN 读取</span>
+                <button type="button" class="btn btn-sm" id="otaSaveCfgBtn">保存设置</button>
+              </div>
+            </div>
+          </details>
+          <details class="ota-details" id="otaBackupDetails">
+            <summary>本地备份与版本回滚（最多保留 3 份）</summary>
+            <div class="ota-backup-list" id="otaBackupList"></div>
+          </details>
+        </div>
+      </div>
       <div class="login-wrap">
         <button class="auth-chip" id="authChip" title="NASA Earthdata 登录状态" aria-haspopup="dialog" aria-expanded="false">
           <span class="auth-dot" id="authDot"></span>
           <span class="auth-text" id="authText">检测中…</span>
         </button>
         <!-- 登录浮层（M5）：凭据缺失或被拒时点凭据章弹出；凭据只在内存完成一次登录 -->
-        <div class="login-pop" id="loginPop" hidden role="dialog" aria-label="Earthdata 登录">
-          <p class="login-title">Earthdata 登录</p>
-          <label class="login-field"><span>用户名</span><input class="input" id="loginUser" autocomplete="username"></label>
-          <label class="login-field"><span>密码</span><input class="input" id="loginPass" type="password" autocomplete="current-password"></label>
-          <p class="login-err" id="loginErr" hidden></p>
-          <label class="login-check"><input type="checkbox" id="loginPersist"><span>同时更新本机凭据（netrc）</span></label>
-          <button class="btn btn-primary btn-block" id="loginGo">登录</button>
-          <p class="login-hint">也可以设置环境变量 EARTHDATA_USERNAME / EARTHDATA_PASSWORD，或写入 netrc 后刷新本页。</p>
+        <div class="login-pop" id="loginPop" hidden role="dialog" aria-label="凭据登录">
+          <div class="login-tabs" id="loginTabs" hidden role="tablist" aria-label="数据源账号">
+            <button type="button" class="login-tab is-active" data-login-tab="podaac" role="tab" aria-selected="true">Earthdata</button>
+            <button type="button" class="login-tab" data-login-tab="aviso" role="tab" aria-selected="false">AVISO+</button>
+          </div>
+          <div class="login-pane" id="loginPanePodaac">
+            <p class="login-title">Earthdata 登录</p>
+            <label class="login-field"><span>用户名</span><input class="input" id="loginUser" autocomplete="username"></label>
+            <label class="login-field"><span>密码</span><input class="input" id="loginPass" type="password" autocomplete="current-password"></label>
+            <p class="login-err" id="loginErr" hidden></p>
+            <label class="login-check"><input type="checkbox" id="loginPersist"><span>同时更新本机凭据（netrc）</span></label>
+            <button class="btn btn-primary btn-block" id="loginGo">登录</button>
+            <p class="login-hint">也可以设置环境变量 EARTHDATA_USERNAME / EARTHDATA_PASSWORD，或写入 netrc 后刷新本页。</p>
+          </div>
+          <div class="login-pane" id="loginPaneAviso" hidden>
+            <p class="login-title" id="avisoLoginTitle">AVISO+ 登录</p>
+            <p class="login-status-line" id="avisoAuthStatusLine">状态：未配置（可先匿名检索）</p>
+            <label class="login-field"><span>邮箱</span><input class="input" id="avisoLoginUser" autocomplete="username" placeholder="AVISO+ 注册邮箱"></label>
+            <label class="login-field"><span>密码</span><input class="input" id="avisoLoginPass" type="password" autocomplete="current-password"></label>
+            <p class="login-err" id="avisoLoginErr" hidden></p>
+            <label class="login-check"><input type="checkbox" id="avisoLoginPersist"><span>同时写入本机凭据（netrc）</span></label>
+            <button class="btn btn-primary btn-block" id="avisoLoginGo">验证并登录</button>
+            <p class="login-hint">需在 <a href="https://www.aviso.altimetry.fr/" target="_blank" rel="noopener noreferrer">AVISO+</a> 注册并勾选 SWOT L3_LR_SSH；也可设环境变量 AVISO_USERNAME / AVISO_PASSWORD。</p>
+          </div>
         </div>
       </div>
       <button class="icon-btn" id="refreshCatalog" title="从 CMR 刷新数据集目录" aria-label="从 CMR 刷新数据集目录">
@@ -150,6 +231,14 @@
     <aside class="panel" id="panel">
       <div class="panel-scroll">
 
+        <section class="field-group provider-group" id="providerGroup" hidden>
+          <span class="field-label">数据源</span>
+          <div class="seg-group provider-seg" role="group" aria-label="数据源切换">
+            <button type="button" class="seg-btn is-active" data-provider="podaac">PO.DAAC</button>
+            <button type="button" class="seg-btn" data-provider="aviso">AVISO+ · CNES</button>
+          </div>
+        </section>
+
         <section class="field-group">
           <label class="field-label" for="collectionSelect">数据集</label>
           <div class="select-wrap">
@@ -158,6 +247,13 @@
           </div>
           <p class="field-name-cn" id="collectionName">选择一个集合开始检索</p>
           <div class="badge-row" id="collectionBadges"></div>
+          <div class="inline-field aviso-only" id="avisoVersionRow" hidden>
+            <label class="field-label" for="avisoVersionSelect">产品版本</label>
+            <div class="select-wrap select-wrap-compact">
+              <select id="avisoVersionSelect" class="select select-compact"></select>
+              <svg class="ico select-caret"><use href="#i-chevron"/></svg>
+            </div>
+          </div>
         </section>
 
         <section class="field-group">
@@ -205,10 +301,14 @@
         </section>
 
         <section class="field-group">
-          <label class="field-label" for="patternSelect">文件名过滤</label>
-          <div class="select-wrap">
+          <label class="field-label" for="patternSelect" id="filterGroupLabel">文件名过滤</label>
+          <div class="select-wrap" id="patternWrap">
             <select id="patternSelect" class="select"></select>
             <svg class="ico select-caret"><use href="#i-chevron"/></svg>
+          </div>
+          <div class="aviso-geom-box aviso-only" id="avisoGeomBox" hidden>
+            <label class="toggle"><input type="checkbox" id="avisoUseGeom" checked><span>按轨道几何过滤空间范围</span></label>
+            <p class="field-hint">空间过滤基于轨道几何近似，非逐文件包围盒</p>
           </div>
           <details class="disclosure">
             <summary>自定义通配 / cycle / pass</summary>
@@ -227,7 +327,7 @@
             <label class="field-label" for="limitInput">单周期上限</label>
             <input type="number" id="limitInput" class="input mono" value="200" min="1" max="2000" step="100">
           </div>
-          <label class="toggle"><input type="checkbox" id="fullMeta"><span>完整元数据（含 MD5，较慢）</span></label>
+          <label class="toggle"><input type="checkbox" id="fullMeta"><span id="fullMetaLabel">完整元数据（含 MD5，较慢）</span></label>
         </section>
 
       </div>
@@ -523,8 +623,13 @@
       <section class="view" data-view="catalog" hidden>
         <div class="panel-card catalog-card">
           <div class="card-head">
-            <span class="card-title"><svg class="ico"><use href="#i-stack"/></svg>PO.DAAC 数据集目录</span>
+            <span class="card-title"><svg class="ico"><use href="#i-stack"/></svg><span id="catalogCardTitle">PO.DAAC 数据集目录</span></span>
             <div class="card-tools">
+              <div class="seg-group" id="catalogProviderFilter" hidden role="group" aria-label="数据源筛选">
+                <button type="button" class="seg-btn is-active" data-cat-provider="all">全部</button>
+                <button type="button" class="seg-btn" data-cat-provider="podaac">PO.DAAC</button>
+                <button type="button" class="seg-btn" data-cat-provider="aviso">AVISO+</button>
+              </div>
               <div class="search-box">
                 <svg class="ico"><use href="#i-search"/></svg>
                 <input type="search" id="catalogSearch" placeholder="搜索短名或用途" aria-label="搜索数据集">
@@ -603,6 +708,7 @@
           </div>
           <dl class="env-list" id="envList">
             <div class="env-row"><dt>Earthdata 凭据</dt><dd id="envAuth">—</dd></div>
+            <div class="env-row" id="envAvisoRow" hidden><dt>AVISO+ 凭据</dt><dd id="envAvisoAuth">—</dd></div>
             <div class="env-row"><dt>下载目录</dt><dd id="envRoot" class="mono-cell">—</dd></div>
             <div class="env-row"><dt>磁盘剩余</dt><dd id="envDisk">—</dd></div>
             <div class="env-row"><dt>下载后端</dt><dd id="envBackend">—</dd></div>

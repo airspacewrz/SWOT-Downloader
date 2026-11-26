@@ -37,6 +37,20 @@ const state = {
   plateCustomUrl: "",       // 自定义 XYZ 模板（只留在内存里，不落盘）
   plateTileGen: 0,          // 覆盖板瓦片图层的世代号：旧图层的回调不许改页脚
   plateTileInflight: 0,     // 覆盖板瓦片当前在飞的请求数（并发闸实效可被外部量到）
+  avisoEnabled: false,      // 服务端是否开启 AVISO+ L3 数据源
+  provider: "podaac",       // 当前检索数据源：podaac / aviso
+  avisoProducts: [],
+  avisoGroups: {},
+  avisoVersions: [],
+  avisoAuth: null,
+  avisoAuthSources: [],
+  catalogProvider: "all",   // 目录页数据源筛选：all / podaac / aviso
+  podaacQuery: null,
+  avisoQuery: null,
+  resultsByProvider: {},
+  loginTab: "podaac",
+  ota: null,
+  otaBusy: false,
 };
 
 /* ─────────────────── 覆盖板底图图层 ───────────────────
@@ -492,6 +506,9 @@ async function init() {
     state.backends = s.backends || {};
     state.diskFreeGb = s.disk_free_gb ?? null;
     state.downloadRoot = s.download_root || "";
+    state.avisoEnabled = !!s.aviso_enabled;
+    state.avisoAuthSources = s.aviso_auth_sources || [];
+    toggleAvisoShellUI();
     renderRegions();
     renderPatterns();
     renderEnv();
@@ -503,6 +520,11 @@ async function init() {
   }
 
   await loadCatalog();
+  if (state.avisoEnabled) {
+    loadAvisoCatalog();
+    refreshAvisoAuth();
+  }
+  loadOtaStatus();
   loadBase();
   refreshAuth();
   connectEvents();
@@ -528,6 +550,35 @@ async function init() {
   });
 }
 
+function toggleAvisoShellUI() {
+  const on = !!state.avisoEnabled;
+  if ($("#providerGroup")) $("#providerGroup").hidden = !on;
+  if ($("#loginTabs")) $("#loginTabs").hidden = !on;
+  if ($("#catalogProviderFilter")) $("#catalogProviderFilter").hidden = !on;
+  if ($("#envAvisoRow")) $("#envAvisoRow").hidden = !on;
+  if (!on && state.provider !== "podaac") {
+    state.provider = "podaac";
+  }
+}
+
+function updateCollectionsMetric() {
+  const box = $("#mCollections");
+  if (!box) return;
+  const valEl = box.querySelector("[data-value]");
+  const footEl = box.querySelector(".metric-foot");
+  const podCount = state.collections.length;
+  const aviCount = state.avisoEnabled ? state.avisoProducts.length : 0;
+  if (state.avisoEnabled && aviCount > 0) {
+    if (valEl) valEl.textContent = fmtNum(podCount + aviCount);
+    if (footEl) footEl.textContent = `PO.DAAC ${podCount} · AVISO+ ${aviCount}`;
+    return;
+  }
+  const cur = state.collections.filter(c => c.status !== "遗留").length;
+  const leg = podCount - cur;
+  if (valEl) valEl.textContent = fmtNum(podCount);
+  if (footEl) footEl.textContent = `${cur} 现行 · ${leg} 遗留`;
+}
+
 async function loadCatalog(refresh = false) {
   try {
     const data = await api(`/api/catalog${refresh ? "?refresh=1" : ""}`);
@@ -536,14 +587,31 @@ async function loadCatalog(refresh = false) {
     for (const [name, items] of Object.entries(state.groups)) {
       for (const c of items) state.collections.push(c);
     }
-    renderCollectionSelect();
+    if (state.provider === "podaac") renderCollectionSelect();
     renderCatalogTable();
-    $("#mCollections").querySelector("[data-value]").textContent = fmtNum(data.summary?.total ?? 0);
-    $("#mCollections").querySelector(".metric-foot").textContent =
-      `${data.summary?.current ?? 0} 现行 · ${data.summary?.legacy ?? 0} 遗留`;
+    updateCollectionsMetric();
     if (refresh) toast(`已从 CMR 刷新：${data.summary?.total ?? 0} 个集合`, "is-ok");
   } catch (e) {
     toast(`目录加载失败：${e.message}`, "is-error");
+  }
+}
+
+async function loadAvisoCatalog(refresh = false) {
+  if (!state.avisoEnabled) return;
+  try {
+    const data = await api(`/api/aviso/catalog${refresh ? "?refresh=1" : ""}`);
+    state.avisoProducts = [];
+    state.avisoGroups = data.groups || {};
+    state.avisoVersions = data.versions || [];
+    for (const [, items] of Object.entries(state.avisoGroups)) {
+      for (const p of items) state.avisoProducts.push(p);
+    }
+    if (state.provider === "aviso") renderCollectionSelect();
+    renderCatalogTable();
+    updateCollectionsMetric();
+    if (refresh) toast(`已刷新 AVISO+ 目录：${data.summary?.total ?? 0} 个子产品`, "is-ok");
+  } catch (e) {
+    if (refresh) toast(`AVISO+ 目录加载失败：${e.message}`, "is-error");
   }
 }
 
@@ -563,6 +631,46 @@ async function loadBase() {
   }
 }
 
+function updateAuthChip() {
+  const chip = $("#authChip"), text = $("#authText");
+  if (!chip || !text) return;
+
+  if (state.provider === "aviso" && state.avisoEnabled) {
+    const a = state.avisoAuth;
+    chip.classList.remove("is-ok", "is-bad");
+    if (a?.ok) {
+      chip.classList.add("is-ok");
+      text.textContent = a.username ? `AVISO+ · ${a.username}` : "AVISO+ 已连接";
+      chip.title = a.message || "AVISO+ 凭据已连接";
+    } else {
+      chip.classList.add("is-bad");
+      const kindMap = {
+        credential: ["AVISO+ 凭据无效", "AVISO+ 用户名或密码被拒绝，请重新登录"],
+        subscription: ["AVISO+ 未订阅", "当前 AVISO+ 账号尚未订阅 SWOT L3_LR_SSH"],
+        network: ["连不上 AVISO+", "无法连接 AVISO+ TDS 校验凭据"],
+        nocreds: ["AVISO+ 未登录", "AVISO+ 检索无需账号；点击配置账号以便下载"],
+      };
+      const [lbl, tip] = kindMap[a?.kind] || ["AVISO+ 未登录", a?.message || "可先匿名检索，下载前请登录 AVISO+"];
+      text.textContent = lbl;
+      chip.title = tip;
+    }
+    return;
+  }
+
+  const p = state.podaacAuth;
+  if (!p) return;
+  chip.classList.remove("is-ok", "is-bad");
+  if (p.ok) {
+    chip.classList.add("is-ok");
+    text.textContent = p.username ? `已连接 · ${p.username}` : "已连接";
+    chip.title = p.message || "";
+  } else {
+    chip.classList.add("is-bad");
+    text.textContent = p.label || "未配置凭据";
+    chip.title = p.tip || "";
+  }
+}
+
 async function refreshAuth() {
   const chip = $("#authChip"), text = $("#authText");
   const sources = state.authSources || [];
@@ -570,28 +678,29 @@ async function refreshAuth() {
 
   // 先用本地凭据状态给出即时反馈，再在后台做一次真实登录
   if (ready) {
-    chip.classList.add("is-ok");
-    text.textContent = "凭据就绪 · 校验中";
+    state.podaacAuth = { ok: true, username: "", message: "凭据就绪 · 校验中" };
+    if (state.provider === "podaac") {
+      chip.classList.add("is-ok");
+      text.textContent = "凭据就绪 · 校验中";
+    }
   } else {
-    chip.classList.add("is-bad");
-    text.textContent = "未配置凭据";
-    chip.title = "请设置 EARTHDATA_USERNAME / EARTHDATA_PASSWORD 环境变量，或在 netrc 中写入 urs.earthdata.nasa.gov 条目";
+    state.podaacAuth = {
+      ok: false,
+      label: "未配置凭据",
+      tip: "请设置 EARTHDATA_USERNAME / EARTHDATA_PASSWORD 环境变量，或在 netrc 中写入 urs.earthdata.nasa.gov 条目",
+    };
+    updateAuthChip();
     return;
   }
   try {
     const data = await api("/api/auth");
     if (data.auth?.ok) {
-      chip.classList.add("is-ok");
-      text.textContent = data.auth.username ? `已连接 · ${data.auth.username}` : "已连接";
-      chip.title = data.auth.message || "";
+      state.podaacAuth = {
+        ok: true,
+        username: data.auth.username || "",
+        message: data.auth.message || "",
+      };
     } else {
-      chip.classList.remove("is-ok");
-      chip.classList.add("is-bad");
-      /* M27：**不许**把「earthaccess 没装 / 连不上 NASA / NASA 服务异常」
-         一律说成「凭据被拒绝」。
-         这三种跟你的密码毫无关系，说成「凭据被拒绝」只会让人去查密码——
-         而密码本来就是对的（用户就是这么绕了一圈才发现不对）。
-         后端现在按 kind 分因，这里照着分文案。 */
       const KIND_TEXT = {
         missing:   ["缺少 earthaccess", "当前 Python 里没装 earthaccess，压根没法校验凭据。请用 .venv\\Scripts\\python.exe run.py 启动。"],
         network:   ["连不上 NASA", "连不上 NASA 登录服务（网络超时或被阻断），这次没能校验你的凭据——不是密码错了。请检查网络/代理。"],
@@ -601,23 +710,206 @@ async function refreshAuth() {
       };
       const kind = data.auth?.kind || "";
       const [label, tip] = KIND_TEXT[kind] || ["凭据未就绪", data.auth?.message || ""];
-      text.textContent = label;
-      chip.title = tip || data.auth?.message || "";
+      state.podaacAuth = { ok: false, label, tip: tip || data.auth?.message || "" };
     }
+    updateAuthChip();
   } catch (e) {
-    chip.classList.remove("is-ok");
-    chip.classList.add("is-bad");
-    text.textContent = "检测失败";
+    state.podaacAuth = { ok: false, label: "检测失败", tip: e.message || "" };
+    updateAuthChip();
+  }
+}
+
+async function refreshAvisoAuth() {
+  if (!state.avisoEnabled) return;
+  const line = $("#avisoAuthStatusLine");
+  try {
+    const data = await api("/api/aviso/auth");
+    state.avisoAuth = data.auth || null;
+    state.avisoAuthSources = data.sources || state.avisoAuthSources;
+    if (line) {
+      line.classList.remove("is-ok", "is-warn");
+      if (state.avisoAuth?.ok) {
+        line.classList.add("is-ok");
+        line.textContent = `状态：已连接（${state.avisoAuth.username}）`;
+      } else {
+        line.classList.add("is-warn");
+        line.textContent = `状态：${state.avisoAuth?.message || "未配置（可先匿名检索）"}`;
+      }
+    }
+    updateAuthChip();
+    renderEnv();
+  } catch (e) {
+    if (line) line.textContent = `状态：检测失败（${e.message}）`;
   }
 }
 
 // ─────────────────────────── 表单 ───────────────────────────
 
+function activeCollections() {
+  return state.provider === "aviso" ? state.avisoProducts : state.collections;
+}
+
+function activeGroups() {
+  return state.provider === "aviso" ? state.avisoGroups : state.groups;
+}
+
+function formatAvisoVersionLabel(v) {
+  return "v" + String(v || "").replace(/^v/i, "").replace(/_/g, ".");
+}
+
+function renderAvisoVersions(c) {
+  const sel = $("#avisoVersionSelect");
+  if (!sel) return;
+  const prev = sel.value;
+  const versions = (c && c.available_versions && c.available_versions.length)
+    ? c.available_versions
+    : (state.avisoVersions.length ? state.avisoVersions : ["v3_0"]);
+  sel.innerHTML = "";
+  for (const v of versions) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = formatAvisoVersionLabel(v);
+    sel.appendChild(opt);
+  }
+  sel.value = versions.includes(prev) ? prev : versions[0];
+}
+
+function snapshotFormQuery() {
+  return {
+    collection: $("#collectionSelect")?.value || "",
+    regionId: $("#regionSelect")?.value || "",
+    bboxW: $("#bboxW")?.value || "",
+    bboxS: $("#bboxS")?.value || "",
+    bboxE: $("#bboxE")?.value || "",
+    bboxN: $("#bboxN")?.value || "",
+    start: $("#startDate")?.value || "",
+    end: $("#endDate")?.value || "",
+    patternSelect: $("#patternSelect")?.value || "",
+    patternInput: $("#patternInput")?.value || "",
+    cycle: $("#cycleInput")?.value || "",
+    pass: $("#passInput")?.value || "",
+    limit: $("#limitInput")?.value || "200",
+    full: !!$("#fullMeta")?.checked,
+    version: $("#avisoVersionSelect")?.value || "",
+    useGeom: $("#avisoUseGeom")?.checked ?? true,
+  };
+}
+
+function restoreFormQuery(snap) {
+  if (!snap) return;
+  if ($("#bboxW")) $("#bboxW").value = snap.bboxW ?? "";
+  if ($("#bboxS")) $("#bboxS").value = snap.bboxS ?? "";
+  if ($("#bboxE")) $("#bboxE").value = snap.bboxE ?? "";
+  if ($("#bboxN")) $("#bboxN").value = snap.bboxN ?? "";
+  if ($("#regionSelect") && snap.regionId !== undefined) $("#regionSelect").value = snap.regionId;
+  if ($("#startDate") && snap.start !== undefined) $("#startDate").value = snap.start;
+  if ($("#endDate") && snap.end !== undefined) $("#endDate").value = snap.end;
+  if ($("#patternSelect") && snap.patternSelect !== undefined) $("#patternSelect").value = snap.patternSelect;
+  if ($("#patternInput") && snap.patternInput !== undefined) $("#patternInput").value = snap.patternInput;
+  if ($("#cycleInput") && snap.cycle !== undefined) $("#cycleInput").value = snap.cycle;
+  if ($("#passInput") && snap.pass !== undefined) $("#passInput").value = snap.pass;
+  if ($("#limitInput") && snap.limit !== undefined) $("#limitInput").value = snap.limit;
+  if ($("#fullMeta") && snap.full !== undefined) $("#fullMeta").checked = !!snap.full;
+  if ($("#avisoUseGeom") && snap.useGeom !== undefined) $("#avisoUseGeom").checked = !!snap.useGeom;
+  syncDateLabels();
+  syncRegionSelection();
+  updateRegionTools();
+}
+
+function switchProvider(nextProvider, { preserveCollection = "" } = {}) {
+  if (!state.avisoEnabled) nextProvider = "podaac";
+  if (nextProvider !== "podaac" && nextProvider !== "aviso") return;
+  if (nextProvider === state.provider) {
+    if (preserveCollection) {
+      $("#collectionSelect").value = preserveCollection;
+      onCollectionChange();
+    }
+    return;
+  }
+
+  // 保存当前数据源的查询表单与检索结果
+  const curSnap = snapshotFormQuery();
+  if (state.provider === "aviso") state.avisoQuery = curSnap;
+  else state.podaacQuery = curSnap;
+  state.resultsByProvider[state.provider] = {
+    results: state.results,
+    selected: new Set(state.selected),
+    cellFilter: state.cellFilter,
+  };
+
+  state.provider = nextProvider;
+  const isAviso = nextProvider === "aviso";
+
+  $$("#providerGroup .seg-btn").forEach(b => {
+    b.classList.toggle("is-active", b.dataset.provider === nextProvider);
+  });
+  $$(".aviso-only").forEach(el => { el.hidden = !isAviso; });
+  if ($("#patternWrap")) $("#patternWrap").hidden = isAviso;
+  if ($("#filterGroupLabel")) $("#filterGroupLabel").textContent = isAviso ? "轨道与空间过滤" : "文件名过滤";
+
+  const fullCb = $("#fullMeta");
+  const fullLbl = $("#fullMetaLabel");
+  if (fullCb) {
+    fullCb.disabled = isAviso;
+    fullCb.closest("label")?.classList.toggle("is-disabled", isAviso);
+    fullCb.closest("label")?.setAttribute(
+      "title",
+      isAviso ? "AVISO+ 不提供官方 MD5 校验和，下载将按 Content-Length 校验" : ""
+    );
+  }
+  if (fullLbl) {
+    fullLbl.textContent = isAviso ? "AVISO+ 无官方 MD5（按长度校验）" : "完整元数据（含 MD5，较慢）";
+  }
+
+  const targetSnap = isAviso ? state.avisoQuery : state.podaacQuery;
+  renderCollectionSelect();
+  if (targetSnap) {
+    restoreFormQuery(targetSnap);
+    if (targetSnap.collection) $("#collectionSelect").value = targetSnap.collection;
+    if (isAviso && targetSnap.version && $("#avisoVersionSelect")) {
+      $("#avisoVersionSelect").value = targetSnap.version;
+    }
+  } else if (isAviso) {
+    // 首次切到 AVISO+ 时默认切到海洋区域（如南海），避免停在陆地流域
+    const scs = state.regions.find(x => x.id === "south_china_sea");
+    if (scs) {
+      applyRegion(scs);
+      if ($("#regionSelect")) $("#regionSelect").value = scs.id;
+      updateRegionTools();
+    }
+    if ($("#patternSelect")) $("#patternSelect").value = "";
+    if ($("#patternInput")) $("#patternInput").value = "";
+    if ($("#cycleInput")) $("#cycleInput").value = "";
+    if ($("#passInput")) $("#passInput").value = "";
+    if ($("#avisoUseGeom")) $("#avisoUseGeom").checked = true;
+  }
+
+  if (preserveCollection) {
+    $("#collectionSelect").value = preserveCollection;
+  }
+  onCollectionChange();
+
+  const savedRes = state.resultsByProvider[nextProvider];
+  state.results = savedRes?.results || null;
+  state.selected = savedRes?.selected ? new Set(savedRes.selected) : new Set();
+  state.cellFilter = savedRes?.cellFilter || null;
+  state.plateCam = null;
+
+  updateAuthChip();
+  renderBboxReadout();
+  renderResults();
+  renderMatrix();
+  renderPlate();
+  renderMetrics();
+}
+
 function renderCollectionSelect() {
   const sel = $("#collectionSelect");
   const current = sel.value;
+  const groups = activeGroups();
+  const list = activeCollections();
   sel.innerHTML = "";
-  for (const [group, items] of Object.entries(state.groups)) {
+  for (const [group, items] of Object.entries(groups)) {
     const og = document.createElement("optgroup");
     og.label = group;
     for (const c of items) {
@@ -628,26 +920,32 @@ function renderCollectionSelect() {
     }
     sel.appendChild(og);
   }
-  const preferred = current && state.collections.some(c => c.short_name === current)
+  const preferred = current && list.some(c => c.short_name === current)
     ? current
-    : (state.collections.find(c => c.short_name === "SWOT_L2_HR_PIXC_D")?.short_name
-       || state.collections[0]?.short_name);
+    : (state.provider === "aviso"
+        ? (list[0]?.short_name || "")
+        : (list.find(c => c.short_name === "SWOT_L2_HR_PIXC_D")?.short_name || list[0]?.short_name));
   if (preferred) sel.value = preferred;
   onCollectionChange();
 }
 
 function onCollectionChange() {
   const sel = $("#collectionSelect");
-  const c = state.collections.find(x => x.short_name === sel.value);
+  const c = activeCollections().find(x => x.short_name === sel.value);
   const name = $("#collectionName");
   const badges = $("#collectionBadges");
   badges.innerHTML = "";
   if (!c) { name.textContent = "选择一个集合开始检索"; sel.title = ""; renderQueryCard(); return; }
 
+  if (state.provider === "aviso") {
+    renderAvisoVersions(c);
+  }
+
   // 中文名是研究者真正用来认集合的东西，英文摘要与 DOI 退到 title 里
   const doiLine = c.doi ? `\nDOI: ${c.doi}` : "";
+  const citeLine = c.citation ? `\n引用: ${c.citation}` : "";
   name.textContent = c.name_cn || c.short_name;
-  name.title = (c.summary || c.short_name) + doiLine;
+  name.title = (c.summary || c.short_name) + doiLine + citeLine;
   sel.title = (c.summary || c.short_name) + doiLine;
   renderQueryCard();
 
@@ -657,9 +955,13 @@ function onCollectionChange() {
     b.textContent = text;
     badges.appendChild(b);
   };
+  if (c.provider === "aviso") add("AVISO+", "is-aviso");
   add(c.level);
+  if (c.grid) add(c.grid);
   add(c.fmt || "—");
-  add(c.status === "遗留" ? "遗留版本" : "现行版本", c.status === "遗留" ? "is-amber" : "is-cyan");
+  if (c.provider !== "aviso") {
+    add(c.status === "遗留" ? "遗留版本" : "现行版本", c.status === "遗留" ? "is-amber" : "is-cyan");
+  }
   if (c.coverage) add(c.coverage);
 }
 
@@ -766,13 +1068,20 @@ function renderPatterns() {
 }
 
 function buildPattern() {
-  const preset = $("#patternSelect").value || "";
+  const preset = $("#patternSelect")?.value || "";
   const typed = $("#patternInput").value.trim();
   const cycle = ($("#cycleInput").value || "").trim();
   const pass = ($("#passInput").value || "").trim();
 
   // 用户手写的通配符优先于预设
   if (typed && typed !== preset) return typed;
+  if (state.provider === "aviso") {
+    if (!cycle && !pass) return "";
+    const pad = (v) => v.length === 1 ? `00${v}` : v.length === 2 ? `0${v}` : v;
+    if (cycle && pass) return `*_${pad(cycle)}_${pad(pass)}_*`;
+    if (cycle) return `*_${pad(cycle)}_*`;
+    return `*_???_${pad(pass)}_*`;
+  }
   if (!cycle && !pass) return preset;
 
   const pad = (v) => v.length === 1 ? `00${v}` : v.length === 2 ? `0${v}` : v;
@@ -793,15 +1102,21 @@ function readQuery() {
   if (w !== null && s !== null && e !== null && n !== null) {
     bbox = [Math.min(w, e), Math.min(s, n), Math.max(w, e), Math.max(s, n)];
   }
-  return {
+  const q = {
     collection: $("#collectionSelect").value,
     bbox,
     start: $("#startDate").value,
     end: $("#endDate").value,
     granule_pattern: buildPattern(),
     limit: parseInt($("#limitInput").value, 10) || 200,
-    full: $("#fullMeta").checked,
+    full: state.provider === "aviso" ? false : $("#fullMeta").checked,
+    provider: state.provider,
   };
+  if (state.provider === "aviso") {
+    q.version = $("#avisoVersionSelect")?.value || "";
+    q.use_geometry = $("#avisoUseGeom")?.checked ?? true;
+  }
+  return q;
 }
 
 /**
@@ -829,7 +1144,8 @@ function renderBboxReadout() {
 }
 
 function applyDefaultFilters() {
-  const p = state.regions.find(x => x.id === "yarlung");
+  const prefId = state.provider === "aviso" ? "south_china_sea" : "yarlung";
+  const p = state.regions.find(x => x.id === prefId) || state.regions.find(x => x.id === "yarlung");
   if (p) {
     applyRegion(p);
     const sel = $("#regionSelect");
@@ -852,6 +1168,7 @@ function applyDefaultFilters() {
   $("#patternInput").value = "";
   $("#cycleInput").value = "";
   $("#passInput").value = "";
+  if ($("#avisoUseGeom")) $("#avisoUseGeom").checked = true;
   syncDateLabels();
   renderBboxReadout();
   renderPlate();
@@ -872,9 +1189,13 @@ async function runSearch() {
   // 检索要按 21 天周期分窗分别查询，先把窗口数告诉用户，
   // 免得一个几十秒的等待看起来像卡住了
   const win = cycleWindow(query.start, query.end);
-  $("#resultsEmptyText").textContent = win
-    ? `正在向 NASA CMR 查询 ${win.count} 个 21 天周期窗口…`
-    : "正在向 NASA CMR 查询…";
+  if (state.provider === "aviso") {
+    $("#resultsEmptyText").textContent = "正在向 AVISO+ TDS 查询目录…";
+  } else {
+    $("#resultsEmptyText").textContent = win
+      ? `正在向 NASA CMR 查询 ${win.count} 个 21 天周期窗口…`
+      : "正在向 NASA CMR 查询…";
+  }
   $("#resultsEmpty").hidden = false;
 
   // CMR 返回全量元数据，400 条往往要 30–60 秒；把耗时显示出来
@@ -889,6 +1210,11 @@ async function runSearch() {
     state.selected.clear();
     state.cellFilter = null;
     state.resultsCap = 600;
+    state.resultsByProvider[state.provider] = {
+      results: res,
+      selected: new Set(),
+      cellFilter: null,
+    };
     renderResults();
     renderMatrix();
     renderPlate();
@@ -953,10 +1279,11 @@ function renderQueryCard() {
   const q = readQuery();
   const coll = $("#qCollection");
   if (coll) {
-    const c = state.collections.find(x => x.short_name === q.collection);
+    const c = activeCollections().find(x => x.short_name === q.collection);
     const name = c ? (c.name_cn || "") : "";
+    const verSuffix = (q.provider === "aviso" && q.version) ? ` · ${formatAvisoVersionLabel(q.version)}` : "";
     coll.innerHTML =
-      `<span class="mono-id">${escapeHtml(q.collection || "—")}</span>` +
+      `<span class="mono-id">${escapeHtml((q.collection || "—") + verSuffix)}</span>` +
       (name ? `<span class="sub">${escapeHtml(name)}</span>` : "");
     coll.title = q.collection || "";
   }
@@ -1034,7 +1361,7 @@ function renderHitsCard() {
     : "无覆盖";
 
   const meta = $("#hitsMeta");
-  if (meta) meta.textContent = `${res.took_seconds ?? 0}s · CMR`;
+  if (meta) meta.textContent = `${res.took_seconds ?? 0}s · ${res.provider === "aviso" ? "AVISO+" : "CMR"}`;
 }
 
 /**
@@ -1065,6 +1392,13 @@ function renderPhase() {
   };
 
   const res = state.results;
+  if (res?.provider === "aviso" && res.mission_phases?.length === 1 && res.mission_phases[0] === "calval") {
+    node.textContent = "CalVal";
+    foot.textContent = "校准轨（1 天重复）无 21 天相位";
+    foot.title = "SWOT CalVal 快速采样阶段重复周期为 1 天，不适用 21 天相位环";
+    drawRing(-1);
+    return;
+  }
   const latest = (res?.granules || [])
     .filter(g => g.start && g.cycle)
     .sort((a, b) => String(a.start).localeCompare(String(b.start)))
@@ -1215,7 +1549,14 @@ function renderMatrix() {
 
   const ax = $("#matrixAx");
   if (ax) {
-    ax.textContent = "21 天周期";
+    if (res.provider === "aviso") {
+      const ph = res.mission_phases || [];
+      ax.textContent = (ph.length === 1 && ph[0] === "calval")
+        ? "CalVal 1 天周期"
+        : (ph.includes("calval") ? "CalVal + 21 天周期" : "21 天周期");
+    } else {
+      ax.textContent = "21 天周期";
+    }
     ax.colSpan = cycles.length || 1;
   }
 
@@ -1262,11 +1603,14 @@ function renderMatrix() {
     return `<tr><th><button type="button" class="matrix-axis-btn matrix-row-btn" data-orbit="${escapeHtml(orbit)}" aria-pressed="false" title="${escapeHtml(rowTitle)}">${escapeHtml(orbit)}</button></th>${cells}</tr>`;
   }).join("");
 
-  // 仅在存在样本截断告警时展示说明，常规状态隐藏冗余小字
+  // 仅在存在样本截断告警或 AVISO 特殊说明（裁剪/CalVal/失败周期）时展示说明，常规状态隐藏冗余小字
   if (scopeEl) {
+    const showScope = truncated.size > 0 || !!res.matrix_capped
+      || (res.failed_cycles && res.failed_cycles.length > 0)
+      || (res.mission_phases && res.mission_phases.includes("calval"));
     scopeEl.textContent = res.scope_note || "";
-    scopeEl.classList.toggle("is-warn", truncated.size > 0);
-    scopeEl.hidden = truncated.size === 0;
+    scopeEl.classList.toggle("is-warn", truncated.size > 0 || !!res.matrix_capped);
+    scopeEl.hidden = !showScope || !scopeEl.textContent;
   }
 
   $$(".cell.has-data", body).forEach(cell => {
@@ -3361,10 +3705,11 @@ async function enqueueSelected() {
   const chosen = (res.granules || []).filter(g => state.selected.has(g.granule_ur));
   if (!chosen.length) return;
   const total = chosen.reduce((s, g) => s + (g.size_mb || 0), 0);
+  const backend = res.provider === "aviso" ? "aviso" : "earthaccess";
   try {
     const r = await api("/api/download", {
       method: "POST",
-      body: { granules: chosen, collection: res.resolved_collection || res.collection },
+      body: { granules: chosen, collection: res.resolved_collection || res.collection, backend },
     });
     /* 去重是后端的决定（M29）：同一文件已在队列或已下完时不会重复排。
        界面必须说清楚「跳过了几个」——写成「已加入 N 个」而实际是 0 个，
@@ -3499,6 +3844,7 @@ function renderQueue() {
 
   body.innerHTML = tasks.map(t => {
     const checked = state.queueSelected.has(t.id);
+    const avTag = t.backend === "aviso" ? `<span class="backend-tag">AVISO</span>` : "";
     return `
     <tr class="${checked ? "is-selected" : ""}" data-id="${t.id}">
       <td class="col-check"><input type="checkbox" class="queue-cb" data-id="${t.id}" ${checked ? "checked" : ""} aria-label="选择任务"></td>
@@ -3518,7 +3864,7 @@ function renderQueue() {
         <div class="progress ${t.status === "running" && !t.received_mb ? "is-indeterminate" : ""}">
           <i style="width:${Math.round((t.status === "done" ? 1 : t.progress) * 100)}%"></i>
         </div>
-        <div class="cell-sub">${escapeHtml((t.message || "") + speedText(t))}</div>
+        <div class="cell-sub">${escapeHtml((t.message || "") + speedText(t))}${avTag}</div>
       </td>
     </tr>`;
   }).join("");
@@ -3538,7 +3884,7 @@ function renderDrawer() {
       <div class="progress ${t.status === "running" && !t.received_mb ? "is-indeterminate" : ""}">
         <i style="width:${Math.round((t.status === "done" ? 1 : t.progress) * 100)}%"></i>
       </div>
-      <div class="dl-meta"><span>${statusLabel(t.status)}${speedText(t)}</span><span>${fmtSize(t.size_mb)}</span></div>
+      <div class="dl-meta"><span>${t.backend === "aviso" ? "AVISO+ · " : ""}${statusLabel(t.status)}${speedText(t)}</span><span>${fmtSize(t.size_mb)}</span></div>
     </div>`).join("");
 }
 
@@ -3574,17 +3920,25 @@ function renderCatalogSummary(items) {
   if (!el) return;
   const byFmt = new Map();
   let legacy = 0;
+  let avisoCnt = 0;
+  let podaacCnt = 0;
   for (const c of items) {
     const f = (c.fmt || "未标注");
     byFmt.set(f, (byFmt.get(f) || 0) + 1);
     if (c.status === "遗留") legacy++;
+    if (c.provider === "aviso") avisoCnt++;
+    else podaacCnt++;
   }
   const fmts = [...byFmt.entries()].sort((a, b) => b[1] - a[1]);
-  // 集合总数不在这条摘要里重复：卡头右侧已经写着「77 / 112 个集合」
-  const parts = [
-    legacy ? `<span class="cs-item"><b>${legacy}</b> 个遗留版本</span>` : "",
-    ...fmts.slice(0, 4).map(([f, n]) => `<span class="cs-item">${escapeHtml(f)} <b>${n}</b></span>`),
-  ].filter(Boolean);
+  const parts = [];
+  if (state.avisoEnabled && state.catalogProvider === "all" && avisoCnt > 0) {
+    parts.push(`<span class="cs-item">PO.DAAC <b>${podaacCnt}</b></span>`);
+    parts.push(`<span class="cs-item">AVISO+ <b>${avisoCnt}</b></span>`);
+  }
+  if (legacy) parts.push(`<span class="cs-item"><b>${legacy}</b> 个遗留版本</span>`);
+  for (const [f, n] of fmts.slice(0, 4)) {
+    parts.push(`<span class="cs-item">${escapeHtml(f)} <b>${n}</b></span>`);
+  }
   el.innerHTML = parts.join("");
   el.hidden = !items.length;
 }
@@ -3593,8 +3947,25 @@ function renderCatalogTable() {
   const body = $("#catalogBody");
   const q = ($("#catalogSearch").value || "").trim().toLowerCase();
   const showLegacy = $("#showLegacy").checked;
+  const provFilter = state.avisoEnabled ? (state.catalogProvider || "all") : "podaac";
 
-  let items = state.collections;
+  const titleEl = $("#catalogCardTitle");
+  if (titleEl) {
+    titleEl.textContent = provFilter === "aviso"
+      ? "AVISO+ 海洋 L3 产品目录"
+      : (state.avisoEnabled && provFilter === "all" ? "SWOT 数据集目录" : "PO.DAAC 数据集目录");
+  }
+
+  let baseItems = [];
+  if (provFilter === "aviso") {
+    baseItems = [...state.avisoProducts];
+  } else if (provFilter === "all" && state.avisoEnabled) {
+    baseItems = [...state.collections, ...state.avisoProducts];
+  } else {
+    baseItems = [...state.collections];
+  }
+
+  let items = baseItems;
   if (!showLegacy) items = items.filter(c => c.status !== "遗留");
   if (q) {
     items = items.filter(c =>
@@ -3606,7 +3977,7 @@ function renderCatalogTable() {
     );
   }
 
-  $("#catalogMeta").textContent = `${items.length} / ${state.collections.length} 个集合`;
+  $("#catalogMeta").textContent = `${items.length} / ${baseItems.length} 个集合`;
   renderCatalogSummary(items);
   if (!items.length) {
     body.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:26px">没有匹配的集合</td></tr>`;
@@ -3614,27 +3985,37 @@ function renderCatalogTable() {
   }
 
   body.innerHTML = items.map(c => {
+    const isAviso = c.provider === "aviso";
     const nameTip = c.doi ? `${c.short_name}\nDOI: ${c.doi}` : c.short_name;
-    const ext = c.landing_page
-      ? `<a class="link-act link-ext" href="${escapeHtml(c.landing_page)}" target="_blank" rel="noopener noreferrer" title="打开 NASA PO.DAAC 官方数据集主页${c.doi ? `（DOI: ${escapeHtml(c.doi)}）` : ""}">官网 ↗</a>`
+    const ext = isAviso && c.doi
+      ? `<a class="link-act link-ext" href="https://doi.org/${escapeHtml(c.doi)}" target="_blank" rel="noopener noreferrer" title="打开 AVISO+ DOI: ${escapeHtml(c.doi)}">DOI ↗</a>`
+      : (c.landing_page
+        ? `<a class="link-act link-ext" href="${escapeHtml(c.landing_page)}" target="_blank" rel="noopener noreferrer" title="打开 NASA PO.DAAC 官方数据集主页${c.doi ? `（DOI: ${escapeHtml(c.doi)}）` : ""}">官网 ↗</a>`
+        : "");
+    const lvlTag = c.level && c.level !== "L2"
+      ? `<span class="lvl-tag is-${c.level.toLowerCase()}">${escapeHtml(c.level)}</span>`
       : "";
+    const provTag = isAviso ? `<span class="lvl-tag is-aviso">AVISO+</span>` : "";
     return `
     <tr>
-      <td class="col-name" title="${escapeHtml(nameTip)}"><span class="cell-name">${escapeHtml(c.short_name)}</span>${
-        c.level && c.level !== "L2" ? `<span class="lvl-tag is-${c.level.toLowerCase()}">${escapeHtml(c.level)}</span>` : ""
-      }</td>
+      <td class="col-name" title="${escapeHtml(nameTip)}"><span class="cell-name">${escapeHtml(c.short_name)}</span>${lvlTag}${provTag}</td>
       <td class="col-cn" title="${escapeHtml(c.name_cn || "")}">${escapeHtml(c.name_cn || "—")}</td>
       <td class="col-fmt mono-cell" title="${escapeHtml(c.fmt || "")}">${escapeHtml(c.fmt || "—")}</td>
       <td class="col-cov" title="${escapeHtml(c.coverage || "")}">${escapeHtml(c.coverage || "—")}</td>
       <td class="col-sum" title="${escapeHtml(c.summary || "")}">${escapeHtml(catalogDesc(c))}</td>
-      <td class="col-act">${ext}<button class="link-act" data-open="${escapeHtml(c.short_name)}" title="用 ${escapeHtml(c.short_name)} 执行检索">用于检索 →</button></td>
+      <td class="col-act">${ext}<button class="link-act" data-open="${escapeHtml(c.short_name)}" data-provider="${isAviso ? "aviso" : "podaac"}" title="用 ${escapeHtml(c.short_name)} 执行检索">用于检索 →</button></td>
     </tr>`;
   }).join("");
 
   $$("#catalogBody button[data-open]").forEach(btn => {
     btn.addEventListener("click", () => {
-      $("#collectionSelect").value = btn.dataset.open;
-      onCollectionChange();
+      const targetProv = btn.dataset.provider || "podaac";
+      if (state.avisoEnabled) {
+        switchProvider(targetProv, { preserveCollection: btn.dataset.open });
+      } else {
+        $("#collectionSelect").value = btn.dataset.open;
+        onCollectionChange();
+      }
       switchView("search");
       toast(`已切换到 ${btn.dataset.open}`);
     });
@@ -3658,10 +4039,38 @@ function renderEnv() {
     : "设置 EARTHDATA_USERNAME / EARTHDATA_PASSWORD，或在 netrc 中写入 urs.earthdata.nasa.gov 条目";
   auth.classList.toggle("is-warn", !sources.length);
 
+  const avEl = $("#envAvisoAuth");
+  if (avEl && state.avisoEnabled) {
+    const a = state.avisoAuth;
+    const avSources = (state.avisoAuthSources || []).filter(s => s.available);
+    if (a?.ok) {
+      avEl.textContent = `已连接（${a.username}）`;
+      avEl.title = a.message || "";
+      avEl.classList.remove("is-warn");
+    } else if (a?.kind === "credential") {
+      avEl.textContent = "凭据无效（请重新登录）";
+      avEl.title = a.message || "";
+      avEl.classList.add("is-warn");
+    } else if (a?.kind === "subscription") {
+      avEl.textContent = "未订阅 SWOT L3_LR_SSH";
+      avEl.title = a.message || "";
+      avEl.classList.add("is-warn");
+    } else if (avSources.length) {
+      avEl.textContent = avSources.map(s => s.label || s.id).join(" · ");
+      avEl.title = avSources.map(s => s.detail || "").join("\n");
+      avEl.classList.remove("is-warn");
+    } else {
+      avEl.textContent = "未配置（检索无需账号）";
+      avEl.title = "设置 AVISO_USERNAME / AVISO_PASSWORD，或在顶栏凭据中登录 AVISO+";
+      avEl.classList.add("is-warn");
+    }
+  }
+
   root.textContent = state.downloadRoot || "—";
   disk.textContent = state.diskFreeGb == null ? "—" : `${state.diskFreeGb} GB`;
   const b = state.backends || {};
-  backend.textContent = b.earthaccess ? "earthaccess 可用" : "earthaccess 不可用";
+  const eaText = b.earthaccess ? "earthaccess 可用" : "earthaccess 不可用";
+  backend.textContent = state.avisoEnabled ? `${eaText} · AVISO+ HTTP Basic (≤2 并发)` : eaText;
 }
 
 // ─────────────────────────── 外观与主题 ───────────────────────────
@@ -3761,13 +4170,27 @@ function toggleThemeMenu(open) {
 
 // ─────────────────────────── 登录浮层（M5） ───────────────────────────
 
+function switchLoginTab(tab) {
+  const next = (tab === "aviso" && state.avisoEnabled) ? "aviso" : "podaac";
+  state.loginTab = next;
+  $$("#loginTabs .login-tab").forEach(btn => {
+    const on = btn.dataset.loginTab === next;
+    btn.classList.toggle("is-active", on);
+    btn.setAttribute("aria-selected", String(on));
+  });
+  if ($("#loginPanePodaac")) $("#loginPanePodaac").hidden = next !== "podaac";
+  if ($("#loginPaneAviso")) $("#loginPaneAviso").hidden = next !== "aviso";
+}
+
 function toggleLoginPop(open) {
   const pop = $("#loginPop"), chip = $("#authChip");
   if (!pop || !chip) return;
   const show = open ?? pop.hidden;
   pop.hidden = !show;
   chip.setAttribute("aria-expanded", String(show));
-  if (show) $("#loginUser")?.focus();
+  if (show) {
+    (state.loginTab === "aviso" ? $("#avisoLoginUser") : $("#loginUser"))?.focus();
+  }
 }
 
 async function submitLogin() {
@@ -3810,6 +4233,57 @@ async function submitLogin() {
   } catch (e) {
     errEl.textContent = `登录请求失败：${e.message}`;
     errEl.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function submitAvisoLogin() {
+  const btn = $("#avisoLoginGo"), errEl = $("#avisoLoginErr");
+  const username = ($("#avisoLoginUser")?.value || "").trim();
+  const password = $("#avisoLoginPass")?.value || "";
+  if (errEl) errEl.hidden = true;
+  if (!username || !password) {
+    if (errEl) {
+      errEl.textContent = "请输入 AVISO+ 注册邮箱与密码";
+      errEl.hidden = false;
+    }
+    return;
+  }
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "校验中…";
+  try {
+    const persist = !!$("#avisoLoginPersist")?.checked;
+    const res = await api("/api/aviso/auth/login", {
+      method: "POST",
+      body: { username, password, persist },
+    });
+    if (res.auth?.ok) {
+      if ($("#avisoLoginPass")) $("#avisoLoginPass").value = "";
+      if ($("#avisoLoginPersist")) $("#avisoLoginPersist").checked = false;
+      state.avisoAuth = res.auth;
+      state.avisoAuthSources = res.sources || state.avisoAuthSources;
+      const line = $("#avisoAuthStatusLine");
+      if (line) {
+        line.classList.remove("is-warn");
+        line.classList.add("is-ok");
+        line.textContent = `状态：已连接（${res.auth.username || username}）`;
+      }
+      toggleLoginPop(false);
+      toast(res.auth.message || `已连接 AVISO+（${username}）`, "is-ok");
+      updateAuthChip();
+      renderEnv();
+    } else if (errEl) {
+      errEl.textContent = res.auth?.message || "AVISO+ 登录失败";
+      errEl.hidden = false;
+    }
+  } catch (e) {
+    if (errEl) {
+      errEl.textContent = `登录请求失败：${e.message}`;
+      errEl.hidden = false;
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = old;
@@ -3874,6 +4348,10 @@ async function uploadRegionFile(file) {
 // ─────────────────────────── 事件绑定 ───────────────────────────
 
 function wireStaticEvents() {
+  $$("#providerGroup .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => switchProvider(btn.dataset.provider));
+  });
+  $("#avisoVersionSelect")?.addEventListener("change", renderQueryCard);
   $("#collectionSelect").addEventListener("change", onCollectionChange);
   $("#runSearch").addEventListener("click", runSearch);
 
@@ -3986,15 +4464,26 @@ function wireStaticEvents() {
   });
   applyTheme(currentTheme());
 
-  // 登录浮层（M5）：凭据缺失/被拒时点凭据章弹出；Esc 与点击外部关闭，Enter 提交
+  // 登录浮层（M5 + AVISO+）：凭据缺失/被拒时点凭据章弹出；Esc 与点击外部关闭，Enter 提交
+  $$("#loginTabs .login-tab").forEach(tab => {
+    tab.addEventListener("click", () => switchLoginTab(tab.dataset.loginTab));
+  });
   $("#authChip").addEventListener("click", () => {
-    const ok = $("#authChip").classList.contains("is-ok");
-    const ttl = document.querySelector("#loginPop .login-title"); if (ttl) ttl.textContent = ok ? 'Earthdata 已连接 · 切换账号' : 'Earthdata 登录';
+    const ttl = document.querySelector("#loginPanePodaac .login-title");
+    if (ttl) ttl.textContent = state.podaacAuth?.ok ? "Earthdata 已连接 · 切换账号" : "Earthdata 登录";
+    const avTtl = $("#avisoLoginTitle");
+    if (avTtl) avTtl.textContent = state.avisoAuth?.ok ? "AVISO+ 已连接 · 切换账号" : "AVISO+ 登录";
+    switchLoginTab(state.avisoEnabled ? state.provider : "podaac");
     toggleLoginPop();
   });
   $("#loginGo").addEventListener("click", submitLogin);
+  $("#avisoLoginGo")?.addEventListener("click", submitAvisoLogin);
   $("#loginPop").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && e.target.tagName === "INPUT") { e.preventDefault(); submitLogin(); }
+    if (e.key === "Enter" && e.target.tagName === "INPUT") {
+      e.preventDefault();
+      if (state.loginTab === "aviso") submitAvisoLogin();
+      else submitLogin();
+    }
   });
   document.addEventListener("click", (e) => {
     const pop = $("#loginPop");
@@ -4054,10 +4543,23 @@ function wireStaticEvents() {
   $("#refreshCatalog").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.classList.add("is-spinning");
-    await loadCatalog(true);
+    if (state.avisoEnabled) {
+      await Promise.all([loadCatalog(true), loadAvisoCatalog(true)]);
+    } else {
+      await loadCatalog(true);
+    }
     btn.classList.remove("is-spinning");
   });
 
+  $$("#catalogProviderFilter .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.catalogProvider = btn.dataset.catProvider || "all";
+      $$("#catalogProviderFilter .seg-btn").forEach(b => {
+        b.classList.toggle("is-active", b === btn);
+      });
+      renderCatalogTable();
+    });
+  });
   $("#catalogSearch").addEventListener("input", renderCatalogTable);
   $("#showLegacy").addEventListener("change", renderCatalogTable);
 
@@ -4277,6 +4779,7 @@ function wireStaticEvents() {
       if (!$("#themeMenu").hidden) { toggleThemeMenu(false); $("#themeBtn").focus(); }
       // 登录浮层同理（M5）
       if (!$("#loginPop").hidden) { toggleLoginPop(false); $("#authChip").focus(); }
+      if (!$("#otaPop")?.hidden) { toggleOtaPop(false); $("#otaChip")?.focus(); }
     }
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { runSearch(); }
   });
@@ -4290,6 +4793,359 @@ function wireStaticEvents() {
       fitMatrixColumns();
     }, 180);
   });
+
+  wireOtaEvents();
+}
+
+// ─────────────────────────── OTA 远程升级 ───────────────────────────
+
+async function otaFetchJson(path, options = {}) {
+  const resp = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (e) {
+    data = null;
+  }
+  return { ok: resp.ok, status: resp.status, data };
+}
+
+function toggleOtaPop(show) {
+  const pop = $("#otaPop");
+  const chip = $("#otaChip");
+  if (!pop || !chip) return;
+  const open = typeof show === "boolean" ? show : pop.hidden;
+  pop.hidden = !open;
+  chip.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    if (!$("#loginPop")?.hidden && typeof toggleLoginPop === "function") toggleLoginPop(false);
+    syncOtaSourceInputs();
+  }
+}
+
+function syncOtaSourceRows() {
+  const mode = $("#otaSourceMode")?.value || "github";
+  const repoRow = $("#otaRepoRow");
+  const urlRow = $("#otaUrlRow");
+  if (repoRow) repoRow.hidden = mode !== "github";
+  if (urlRow) urlRow.hidden = mode !== "manifest";
+}
+
+function syncOtaSourceInputs() {
+  const cfg = state.ota?.config;
+  if (!cfg) return;
+  const srcForm = $("#otaSourceDetails");
+  if (srcForm && srcForm.contains(document.activeElement)) return;
+  if ($("#otaSourceMode")) $("#otaSourceMode").value = cfg.source_mode || "github";
+  if ($("#otaGithubRepo")) $("#otaGithubRepo").value = cfg.github_repo || "";
+  if ($("#otaManifestUrl")) $("#otaManifestUrl").value = cfg.manifest_url || "";
+  if ($("#otaAutoCheck")) $("#otaAutoCheck").checked = Boolean(cfg.auto_check);
+  if ($("#otaAllowPre")) $("#otaAllowPre").checked = Boolean(cfg.allow_prerelease);
+  syncOtaSourceRows();
+}
+
+function renderOtaUI() {
+  const wrap = $("#otaWrap");
+  if (!wrap) return;
+  const st = state.ota;
+  if (!st || !st.enabled) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+
+  const verTxt = `v${st.version || "1.0.0"}`;
+  if ($("#otaChipVer")) $("#otaChipVer").textContent = verTxt;
+  if ($("#otaPopTitle")) $("#otaPopTitle").textContent = `SWOT 控制台 ${verTxt}`;
+
+  const chip = $("#otaChip");
+  const tag = $("#otaChipTag");
+  const hasUpdate = Boolean(st.update_available);
+  const rolledBack = st.phase === "rolled_back";
+  const hasErr = st.phase === "error";
+
+  if (chip) {
+    chip.classList.toggle("is-update", hasUpdate && !hasErr);
+    chip.classList.toggle("is-warn", rolledBack || hasErr);
+    chip.classList.toggle("is-ok", !hasUpdate && !rolledBack && !hasErr && Boolean(st.config?.configured));
+  }
+  if (tag) {
+    tag.hidden = !(hasUpdate || rolledBack);
+    tag.textContent = rolledBack ? "已回滚" : "有更新";
+  }
+
+  const sub = $("#otaPopSub");
+  if (sub) {
+    const cfg = st.config || {};
+    if (!cfg.configured) {
+      sub.textContent = "未配置更新源 · 点击下方设置开启检查";
+    } else if (st.phase === "checking") {
+      sub.textContent = "正在检查远端版本…";
+    } else if (st.phase === "downloading") {
+      sub.textContent = "正在下载更新包并校验 SHA-256…";
+    } else if (st.ready_to_install) {
+      sub.textContent = `v${st.staged_version} 已校验就绪，可重启安装`;
+    } else if (hasUpdate) {
+      sub.textContent = `发现新版本 v${st.latest_release?.version || ""}`;
+    } else if (st.phase === "up_to_date") {
+      sub.textContent = "当前已是最新版本";
+    } else {
+      sub.textContent = cfg.source_mode === "github"
+        ? `GitHub · ${cfg.github_repo}`
+        : `Manifest · ${cfg.manifest_url}`;
+    }
+  }
+
+  const alertEl = $("#otaAlert");
+  if (alertEl) {
+    const errMsg = st.last_error || st.compat_error || "";
+    if (rolledBack && st.last_result?.error) {
+      alertEl.hidden = false;
+      alertEl.classList.remove("is-error");
+      alertEl.textContent = st.last_result.error;
+    } else if (errMsg) {
+      alertEl.hidden = false;
+      alertEl.classList.add("is-error");
+      alertEl.textContent = errMsg;
+    } else if (st.last_result?.ok && st.last_result?.version === st.version) {
+      alertEl.hidden = false;
+      alertEl.classList.remove("is-error");
+      alertEl.textContent = `上次${st.last_result.action === "rollback" ? "回滚" : "更新"}已生效（v${st.version}）。`;
+    } else {
+      alertEl.hidden = true;
+      alertEl.textContent = "";
+    }
+  }
+
+  const relBox = $("#otaReleaseBox");
+  const rel = st.latest_release;
+  if (relBox) {
+    if (rel && hasUpdate) {
+      relBox.hidden = false;
+      if ($("#otaRelVer")) $("#otaRelVer").textContent = `v${rel.version}`;
+      if ($("#otaRelMeta")) {
+        const sizeMb = rel.size_bytes > 0 ? `${(rel.size_bytes / 1048576).toFixed(2)} MB` : "";
+        $("#otaRelMeta").textContent = [rel.source === "github" ? "GitHub" : "HTTPS", sizeMb].filter(Boolean).join(" · ");
+      }
+      if ($("#otaRelNotes")) $("#otaRelNotes").textContent = rel.notes || "（该发行版未附带详细说明）";
+
+      const isDl = st.phase === "downloading";
+      const ready = Boolean(st.ready_to_install && st.staged_version === rel.version);
+      const progWrap = $("#otaProgWrap");
+      if (progWrap) {
+        progWrap.hidden = !isDl;
+        const pct = Math.max(0, Math.min(100, Number(st.progress?.percent || 0)));
+        if ($("#otaProgFill")) $("#otaProgFill").style.width = `${pct}%`;
+        if ($("#otaProgTxt")) $("#otaProgTxt").textContent = `${pct.toFixed(0)}%`;
+      }
+      const prepBtn = $("#otaPrepareBtn");
+      const applyBtn = $("#otaApplyBtn");
+      if (prepBtn) {
+        prepBtn.hidden = ready;
+        prepBtn.disabled = isDl || Boolean(state.otaBusy) || !st.compatible;
+        prepBtn.textContent = isDl ? "下载校验中…" : "下载并校验";
+      }
+      if (applyBtn) {
+        applyBtn.hidden = !ready;
+        applyBtn.disabled = st.phase === "restarting" || Boolean(state.otaBusy);
+        applyBtn.textContent = st.phase === "restarting" ? "正在重启…" : "确认安装并重启";
+      }
+    } else {
+      relBox.hidden = true;
+    }
+  }
+
+  const chkBtn = $("#otaCheckBtn");
+  if (chkBtn) {
+    chkBtn.disabled = !st.config?.configured || st.phase === "checking" || st.phase === "downloading" || Boolean(state.otaBusy);
+  }
+
+  syncOtaSourceInputs();
+
+  const bList = $("#otaBackupList");
+  if (bList) {
+    const backups = Array.isArray(st.backups) ? st.backups : [];
+    if (!backups.length) {
+      bList.innerHTML = `<div class="ota-backup-empty">暂无本地备份（执行升级时将自动保存最近 3 份）</div>`;
+    } else {
+      bList.innerHTML = backups.map((b) => {
+        const tm = escapeHtml((b.created_at || "").replace("T", " ").replace("Z", " UTC"));
+        const ver = escapeHtml(b.version || "?");
+        const id = escapeHtml(b.id || "");
+        return `<div class="ota-backup-row">
+          <div><strong class="mono">v${ver}</strong><div class="ota-sub">${tm}</div></div>
+          <button type="button" class="btn btn-sm ota-rb-btn" data-backup-id="${id}">回滚此版</button>
+        </div>`;
+      }).join("");
+      bList.querySelectorAll(".ota-rb-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          rollbackOtaBackup(btn.getAttribute("data-backup-id") || "");
+        });
+      });
+    }
+  }
+}
+
+async function loadOtaStatus() {
+  try {
+    const res = await otaFetchJson("/api/ota/status");
+    if (res.status === 404 || !res.ok || !res.data) {
+      state.ota = null;
+      renderOtaUI();
+      return;
+    }
+    state.ota = res.data;
+    renderOtaUI();
+  } catch (e) {
+    /* 禁用 OTA 时保持静默 */
+  }
+}
+
+async function saveOtaConfig() {
+  const payload = {
+    source_mode: $("#otaSourceMode")?.value || "github",
+    github_repo: ($("#otaGithubRepo")?.value || "").trim(),
+    manifest_url: ($("#otaManifestUrl")?.value || "").trim(),
+    auto_check: Boolean($("#otaAutoCheck")?.checked),
+    allow_prerelease: Boolean($("#otaAllowPre")?.checked),
+  };
+  const res = await otaFetchJson("/api/ota/config", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    toast(res.data?.error || "保存更新源配置失败", "error");
+    return;
+  }
+  state.ota = res.data;
+  renderOtaUI();
+  toast("OTA 更新源设置已保存", "ok");
+}
+
+async function checkOtaUpdates() {
+  state.otaBusy = true;
+  renderOtaUI();
+  try {
+    const res = await otaFetchJson("/api/ota/check", { method: "POST", body: "{}" });
+    if (!res.ok) {
+      toast(res.data?.error || "检查更新失败", "error");
+      await loadOtaStatus();
+      return;
+    }
+    state.ota = res.data;
+    renderOtaUI();
+    if (res.data?.update_available) {
+      toast(`发现新版本 v${res.data.latest_release?.version}`, "ok");
+    } else {
+      toast("当前已是最新版本", "ok");
+    }
+  } finally {
+    state.otaBusy = false;
+    renderOtaUI();
+  }
+}
+
+async function prepareOtaUpdate() {
+  state.otaBusy = true;
+  renderOtaUI();
+  try {
+    const res = await otaFetchJson("/api/ota/prepare", {
+      method: "POST",
+      body: JSON.stringify({ async: true }),
+    });
+    if (!res.ok) {
+      toast(res.data?.error || "启动下载失败", "error");
+      return;
+    }
+    state.ota = res.data;
+    renderOtaUI();
+    toast("已开始下载并校验更新包…", "ok");
+  } finally {
+    state.otaBusy = false;
+    renderOtaUI();
+  }
+}
+
+async function waitForOtaRestart(expectedVersion, actionLabel) {
+  toast(`${actionLabel}，正在重启服务至 v${expectedVersion}…`, "ok");
+  const deadline = Date.now() + 35000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 900));
+    try {
+      const res = await otaFetchJson("/api/ota/status");
+      if (res.ok && res.data) {
+        state.ota = res.data;
+        renderOtaUI();
+        toast(`服务已恢复（当前版本 v${res.data.version}），即将刷新界面…`, "ok");
+        setTimeout(() => window.location.reload(), 650);
+        return;
+      }
+    } catch (e) {
+      /* 服务重启期间连接中断属正常现象，继续轮询 */
+    }
+  }
+  toast("服务重启超时，请检查本地终端输出或手动刷新页面", "error");
+}
+
+async function postRestartAction(endpoint, basePayload, expectedVersion, actionLabel) {
+  let payload = { ...basePayload, pause_downloads: false };
+  let res = await otaFetchJson(endpoint, { method: "POST", body: JSON.stringify(payload) });
+  if (res.status === 409 && res.data?.code === "downloads_active") {
+    const ok = window.confirm(
+      `当前有 ${res.data.active_downloads || 1} 个下载任务正在进行中。\n是否先安全暂停全部下载并立即重启完成${actionLabel}？`
+    );
+    if (!ok) return;
+    payload = { ...basePayload, pause_downloads: true };
+    res = await otaFetchJson(endpoint, { method: "POST", body: JSON.stringify(payload) });
+  }
+  if (!res.ok) {
+    toast(res.data?.error || `${actionLabel}失败`, "error");
+    await loadOtaStatus();
+    return;
+  }
+  await waitForOtaRestart(res.data?.target_version || expectedVersion, actionLabel);
+}
+
+async function applyOtaUpdate() {
+  const st = state.ota;
+  if (!st?.ready_to_install) return;
+  const targetVer = st.staged_version;
+  if (!window.confirm(`确认将控制台升级为 v${targetVer} 并重启本地服务？\n（升级前将自动备份当前版本，您的 SWOT_data 数据不会受到任何影响）`)) {
+    return;
+  }
+  await postRestartAction("/api/ota/apply", {}, targetVer, "安装更新");
+}
+
+async function rollbackOtaBackup(backupId) {
+  if (!backupId) return;
+  if (!window.confirm(`确认从备份 ${backupId} 回滚并重启控制台？`)) {
+    return;
+  }
+  await postRestartAction("/api/ota/rollback", { backup_id: backupId }, "", "版本回滚");
+}
+
+function wireOtaEvents() {
+  const chip = $("#otaChip");
+  const pop = $("#otaPop");
+  if (!chip || !pop) return;
+
+  chip.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleOtaPop();
+  });
+  document.addEventListener("click", (e) => {
+    if (!pop.hidden && !$("#otaWrap")?.contains(e.target)) {
+      toggleOtaPop(false);
+    }
+  });
+  $("#otaSourceMode")?.addEventListener("change", syncOtaSourceRows);
+  $("#otaSaveCfgBtn")?.addEventListener("click", saveOtaConfig);
+  $("#otaCheckBtn")?.addEventListener("click", checkOtaUpdates);
+  $("#otaPrepareBtn")?.addEventListener("click", prepareOtaUpdate);
+  $("#otaApplyBtn")?.addEventListener("click", applyOtaUpdate);
 }
 
 // ─────────────────────────── SSE ───────────────────────────
@@ -4311,6 +5167,11 @@ function connectEvents() {
   es.onmessage = (ev) => {
     try {
       const data = JSON.parse(ev.data);
+      if (data.type === "ota" && data.status) {
+        state.ota = data.status;
+        renderOtaUI();
+        return;
+      }
       if (data.type === "task" || data.type === "enqueued" || data.type === "cleared"
           || data.type === "cancelled" || data.type === "paused_all"
           || data.type === "resumed_all" || data.type === "deleted") {

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="http://www.unidata.ucar.edu/namespaces/thredds/InvCatalog/v1.0" version="1.2">
+  <dataset name="l3_lr_ssh/v3_0/Basic/reproc/cycle_474/">
+    <dataset name="SWOT_L3_LR_SSH_Basic_474_003_20230328T234417_20230329T003522_v3.0.nc" urlPath="dataset-l3-swot-karin-nadir-validated/l3_lr_ssh/v3_0/Basic/reproc/cycle_474/SWOT_L3_LR_SSH_Basic_474_003_20230328T234417_20230329T003522_v3.0.nc">
+      <dataSize units="Mbytes">3.738</dataSize>
+      <date type="modified">2025-11-24T16:24:38Z</date>
+    </dataset>
+  </dataset>
+</catalog>

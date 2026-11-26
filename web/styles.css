@@ -360,6 +360,29 @@ button.auth-chip { font: inherit;}
 .login-err { font-size: 13px; color: #FFB4B7; line-height: 1.5;}
 
 .login-hint { font-size: 13px; color: var(--text-3); line-height: 1.5; text-wrap: pretty;}
+.login-hint a { color: var(--accent); text-decoration: none;}
+.login-hint a:hover { text-decoration: underline;}
+
+.login-tabs {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+  padding: 2px; border-radius: var(--r-sm);
+  background: var(--ink-800); border: 1px solid var(--line);}
+.login-tabs[hidden],
+.login-pane[hidden] { display: none;}
+.login-pane { display: flex; flex-direction: column; gap: 8px;}
+.login-tab {
+  height: 24px; border: 0; border-radius: 2px;
+  background: transparent; color: var(--text-3);
+  font-size: 12px; font-weight: 500; cursor: pointer;
+  transition: background var(--dur-press) var(--ease-out), color var(--dur-press) var(--ease-out);}
+.login-tab:hover { color: var(--text-1);}
+.login-tab.is-active { background: var(--accent-soft); color: var(--accent);}
+.login-status-line {
+  font-size: 12px; color: var(--text-2); line-height: 1.4;
+  padding: 4px 7px; border-radius: var(--r-sm);
+  background: var(--ink-800); border: 1px solid var(--line);}
+.login-status-line.is-ok { color: var(--green); border-color: rgba(var(--green-rgb), .32);}
+.login-status-line.is-warn { color: var(--amber); border-color: var(--amber-line);}
 
 
 .icon-btn {
@@ -744,6 +767,43 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover { opacity: .8;}
 .badge.is-cyan { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft);}
 
 .badge.is-amber { color: var(--amber); border-color: var(--amber-line); background: var(--amber-soft);}
+
+.badge.is-aviso { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); font-weight: 600;}
+
+/* 数据源分段控件与 AVISO 紧凑参数行 */
+.provider-group {
+  flex-direction: row; align-items: center; justify-content: space-between; gap: 8px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--line);}
+.provider-group[hidden],
+.aviso-only[hidden],
+.seg-group[hidden],
+.env-row[hidden],
+#patternWrap[hidden] { display: none;}
+
+.seg-group {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: var(--r-sm);
+  background: var(--ink-800); border: 1px solid var(--line-mid);}
+.seg-btn {
+  height: 22px; padding: 0 8px; border: 0; border-radius: 2px;
+  background: transparent; color: var(--text-3);
+  font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer;
+  transition: background var(--dur-press) var(--ease-out), color var(--dur-press) var(--ease-out);}
+.seg-btn:hover { color: var(--text-1);}
+.seg-btn.is-active { background: var(--accent-soft); color: var(--accent);}
+
+.select-wrap-compact { flex: 1; min-width: 0;}
+.select-compact { height: 28px; font-size: 13px;}
+.aviso-geom-box { display: flex; flex-direction: column; gap: 4px;}
+.aviso-geom-box .field-hint { font-size: 12px; line-height: 1.35;}
+.toggle.is-disabled { opacity: .58; cursor: not-allowed;}
+.toggle.is-disabled input { cursor: not-allowed;}
+.lvl-tag.is-aviso { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft);}
+.backend-tag {
+  display: inline-block; margin-left: 6px; padding: 0 5px;
+  border-radius: 2px; font-family: var(--mono); font-size: 11px;
+  background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--accent);
+  vertical-align: 1px;}
 
 
 /* 主操作吸底：常驻视口底部，表单滚动时按钮不移位 */
@@ -2734,3 +2794,219 @@ input[type="checkbox"]:indeterminate { background: var(--accent-soft); border-co
     transition-duration: .001ms !important;}
   .view.is-entering > * { opacity: 1;}
 }
+
+
+/* ─────────────────── OTA 远程升级顶栏状态条与浮层 ─────────────────── */
+
+.ota-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.ota-wrap[hidden] { display: none; }
+
+.ota-chip { gap: 6px; }
+.ota-chip .ota-dot { background: var(--text-3); }
+.ota-chip.is-ok .ota-dot { background: var(--green); }
+.ota-chip.is-update .ota-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.ota-chip.is-warn .ota-dot { background: var(--amber); }
+
+.ota-chip-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.3;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-line);
+}
+.ota-chip-tag[hidden] { display: none; }
+
+.ota-pop {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 392px;
+  max-width: calc(100vw - 24px);
+  max-height: 78vh;
+  overflow-y: auto;
+  background: var(--ink-850);
+  border: 1px solid var(--line-mid);
+  border-radius: var(--r-md);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, .46);
+  padding: 13px 14px;
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ota-pop[hidden] { display: none; }
+
+.ota-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ota-head strong { font-size: 14px; color: var(--text-1); }
+.ota-sub { font-size: 12px; color: var(--text-3); margin-top: 2px; }
+
+.ota-alert {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  font-size: 12.5px;
+  line-height: 1.5;
+  border: 1px solid var(--amber-line);
+  background: var(--amber-soft);
+  color: var(--text-1);
+}
+.ota-alert[hidden] { display: none; }
+.ota-alert.is-error {
+  border-color: rgba(var(--red-rgb), .45);
+  background: var(--red-soft);
+}
+
+.ota-release {
+  padding: 10px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--accent-line);
+  background: var(--ink-800);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ota-release[hidden] { display: none; }
+
+.ota-rel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ota-rel-head strong { font-size: 13.5px; color: var(--accent); }
+.ota-rel-meta { font-size: 11.5px; color: var(--text-3); }
+
+.ota-notes {
+  margin: 0;
+  padding: 7px 9px;
+  max-height: 120px;
+  overflow-y: auto;
+  border-radius: var(--r-sm);
+  background: var(--ink-850);
+  border: 1px solid var(--line);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ota-prog {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ota-prog[hidden] { display: none; }
+.ota-prog-bar {
+  flex: 1;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--ink-750);
+  overflow: hidden;
+}
+.ota-prog-bar > i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width .2s var(--ease-out);
+}
+.ota-prog-txt { font-size: 11.5px; color: var(--text-2); min-width: 42px; text-align: right; }
+
+.ota-rel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ota-details {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.ota-details > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-2);
+  user-select: none;
+}
+.ota-details > summary:hover { color: var(--text-1); }
+
+.ota-form {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ota-lbl {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.ota-lbl[hidden] { display: none; }
+.ota-lbl input,
+.ota-lbl select {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-mid);
+  background: var(--ink-800);
+  color: var(--text-1);
+  font-size: 12.5px;
+}
+
+.ota-chk-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.ota-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.ota-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+.ota-hint { font-size: 11px; color: var(--text-3); line-height: 1.35; }
+
+.ota-backup-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ota-backup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--ink-800);
+  font-size: 12px;
+}
+.ota-backup-empty { font-size: 12px; color: var(--text-3); padding: 4px 0; }

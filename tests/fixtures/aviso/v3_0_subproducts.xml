@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="http://www.unidata.ucar.edu/namespaces/thredds/InvCatalog/v1.0" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.2">
+  <dataset name="l3_lr_ssh/v3_0/">
+    <catalogRef xlink:href="Basic/catalog.xml" xlink:title="Basic" name="Basic" />
+    <catalogRef xlink:href="Expert/catalog.xml" xlink:title="Expert" name="Expert" />
+    <catalogRef xlink:href="Technical/catalog.xml" xlink:title="Technical" name="Technical" />
+    <catalogRef xlink:href="Unsmoothed/catalog.xml" xlink:title="Unsmoothed" name="Unsmoothed" />
+  </dataset>
+</catalog>

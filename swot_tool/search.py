@@ -54,6 +54,9 @@ class SearchQuery:
     limit: int = 2000
     include_legacy: bool = False
     full: bool = False                       # True 走 earthaccess UMM 通道（慢但含 MD5）
+    provider: str = "podaac"                 # 数据源：podaac / aviso
+    version: str = ""                        # AVISO+ 版本目录（如 v3_0），空表示最新
+    use_geometry: bool = True                # AVISO+ 是否启用轨道几何空间过滤
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -98,6 +101,8 @@ class Granule:
     checksum_algo: str = ""
     url: str = ""
     meta: GranuleMeta | None = None
+    provider: str = "podaac"
+    mission_phase: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -133,6 +138,9 @@ class SearchResult:
     failed_cycles: list[int] = field(default_factory=list)       # 查询失败的周期
     windows: list[dict[str, Any]] = field(default_factory=list)  # 每个周期窗口的命中/载入
     scope_note: str = ""      # 统计口径说明（矩阵就地披露）
+    provider: str = "podaac"
+    mission_phases: list[str] = field(default_factory=list)
+    matrix_capped: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,6 +163,9 @@ class SearchResult:
             "failed_cycles": self.failed_cycles,
             "windows": self.windows,
             "scope_note": self.scope_note,
+            "provider": self.provider,
+            "mission_phases": self.mission_phases,
+            "matrix_capped": self.matrix_capped,
         }
 
 
@@ -758,6 +769,20 @@ def resolve_collection(query: SearchQuery, collections: list[catalog_mod.Collect
 
 def search(query: SearchQuery, collections: list[catalog_mod.Collection] | None = None) -> SearchResult:
     """执行一次 granule 检索。"""
+    if (query.provider or "podaac").lower() == "aviso":
+        from . import aviso as aviso_mod  # noqa: PLC0415
+
+        if not aviso_mod.is_enabled():
+            return SearchResult(
+                query=query,
+                collection=query.collection,
+                provider="aviso",
+                error="AVISO+ 数据源当前已关闭（SWOT_ENABLE_AVISO=0）。",
+            )
+        from .aviso.search import search as aviso_search  # noqa: PLC0415
+
+        return aviso_search(query, collections)
+
     started = time.time()
     if collections is None:
         collections = catalog_mod.load_catalog()

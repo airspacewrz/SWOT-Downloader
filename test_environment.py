@@ -96,6 +96,35 @@ def check_catalog() -> None:
         line(OK, group, f"{len(items)} 个")
 
 
+def check_aviso() -> None:
+    from swot_tool import aviso as aviso_mod
+
+    if not aviso_mod.is_enabled():
+        return
+    from swot_tool.aviso import auth as aviso_auth, registry as aviso_registry, tds as aviso_tds
+
+    print("\n6. AVISO+ L3 海洋产品")
+    url = f"{aviso_tds.CATALOG_BASE}/catalog.xml"
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "swot-console/1.0", "Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            _ = r.read()
+        line(OK, "AVISO+ TDS 可达", f"{time.time() - t0:.1f}s")
+    except Exception as exc:  # noqa: BLE001
+        line(BAD, "AVISO+ TDS 不可达", str(exc))
+
+    products = aviso_registry.load_products()
+    line(OK, "L3_LR_SSH 子产品", f"{len(products)} 个（{', '.join(p.subproduct for p in products)}）")
+
+    sources = aviso_auth.credential_sources()
+    for s in sources:
+        line(OK if s["available"] else WARN, s["label"], s["detail"])
+    if not any(s["available"] for s in sources):
+        line(WARN, "未配置 AVISO+ 凭据",
+             "检索无需账号；下载前可设置 AVISO_USERNAME / AVISO_PASSWORD 或在界面登录")
+
+
 def main() -> int:
     print("=" * 66)
     print("SWOT 控制台 — 环境自检")
@@ -105,6 +134,7 @@ def main() -> int:
     check_cmr()
     check_credentials()
     check_catalog()
+    check_aviso()
     print("\n" + "=" * 66)
     print("下一步：python run.py 启动图形界面")
     print("=" * 66)

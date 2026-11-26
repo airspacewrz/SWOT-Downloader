@@ -6,3 +6,5 @@ SWOT_data/
 # 人工上传的空间范围文件是用户的数据，不是仓库的一部分。
 # 内置区域（regions/*.kml）要进版本库，上传目录不进。
 regions/uploads/
+.pytest_cache/
+dist/
