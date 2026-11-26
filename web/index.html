@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>SWOT 控制台 · 卫星数据检索与下载</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script>
+/* 主题与外观引导：首帧即正确色彩，不闪默认青/默认深色。
+   主题只认 6 个合法 key；外观只认 system / light / dark（默认跟随系统）。 */
+(function () {
+  try {
+    var t = localStorage.getItem("swot-theme") || "";
+    if (/^(cyan|violet|jade|amber-gold|rose|azure)$/.test(t) && t !== "cyan") {
+      document.documentElement.setAttribute("data-theme", t);
+    }
+    var m = localStorage.getItem("swot-mode") || "system";
+    if (!/^(system|light|dark)$/.test(m)) m = "system";
+    var isLight = m === "light" || (
+      m === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+    );
+    if (isLight) document.documentElement.setAttribute("data-mode", "light");
+  } catch (e) { /* 隐私模式等 localStorage 不可用：保持默认主题并尝试跟随系统 */
+    try {
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        document.documentElement.setAttribute("data-mode", "light");
+      }
+    } catch (e2) {}
+  }
+})();
+</script>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 32'%3E%3Crect width='36' height='32' rx='6' fill='%230A0F14'/%3E%3Cpath d='M3.2 15.8C5.2 12.6 11 11.8 14.5 11.7M23 11.9C27.6 12.3 31.6 13.4 32.8 15.8' fill='none' stroke='%234FD6C8' stroke-width='1.1' opacity='.5'/%3E%3Cpath d='M16.4 3.5 10 19.5h4.8l3.4-10.3Z' fill='%234FD6C8' fill-opacity='.22' stroke='%234FD6C8' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M19.6 28.5 26 12.5h-4.8l-3.4 10.3Z' fill='none' stroke='%23E2EAF2' stroke-width='1.65' stroke-linejoin='round'/%3E%3Cpath d='M2.5 16C4.5 20.2 31.5 20.2 33.5 16' fill='none' stroke='%23F0A93B' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<!-- 图标精灵：Radix 风格，15px 网格，1.5px 描边，直角端点 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-search" viewBox="0 0 15 15"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 13.5 13.5"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 15 15"><rect x="1.5" y="1.5" width="5" height="5"/><rect x="8.5" y="1.5" width="5" height="5"/><rect x="1.5" y="8.5" width="5" height="5"/><rect x="8.5" y="8.5" width="5" height="5"/></symbol>
+  <symbol id="i-stack" viewBox="0 0 15 15"><path d="M7.5 1.5 13.5 5 7.5 8.5 1.5 5Z"/><path d="M1.5 8 7.5 11.5 13.5 8"/><path d="M1.5 11 7.5 14.5 13.5 11"/></symbol>
+  <symbol id="i-download" viewBox="0 0 15 15"><path d="M7.5 1.5v8"/><path d="M4 6.5 7.5 10 11 6.5"/><path d="M1.5 12.5h12"/></symbol>
+  <!-- 上传：箭头向上入托盘（与 i-download 上下镜像） -->
+  <symbol id="i-upload" viewBox="0 0 15 15"><path d="M7.5 12.5v-8"/><path d="M4 7.5 7.5 4l3.5 3.5"/><path d="M1.5 2.5h12"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 15 15"><circle cx="7.5" cy="7.5" r="6"/><path d="M1.5 7.5h12"/><path d="M7.5 1.5c2 2.2 2 9.8 0 12"/><path d="M7.5 1.5c-2 2.2-2 9.8 0 12"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 15 15"><circle cx="7.5" cy="7.5" r="2.2"/><path d="M7.5 1v2M7.5 12v2M1 7.5h2M12 7.5h2M2.9 2.9l1.4 1.4M10.7 10.7l1.4 1.4M12.1 2.9l-1.4 1.4M4.3 10.7l-1.4 1.4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></symbol>
+  <symbol id="i-x" viewBox="0 0 15 15"><path d="M3.5 3.5 11.5 11.5M11.5 3.5 3.5 11.5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 15 15"><circle cx="7.5" cy="7.5" r="6"/><path d="M7.5 4v3.8l2.4 1.4"/></symbol>
+  <symbol id="i-target" viewBox="0 0 15 15"><circle cx="7.5" cy="7.5" r="5.5"/><circle cx="7.5" cy="7.5" r="1.6"/></symbol>
+  <!-- 回到范围：四角括号 + 向内的箭头（取景框收拢） -->
+  <symbol id="i-fit" viewBox="0 0 15 15"><path d="M1.8 5V2.6a.8.8 0 0 1 .8-.8H5"/><path d="M10 1.8h2.4a.8.8 0 0 1 .8.8V5"/><path d="M13.2 10v2.4a.8.8 0 0 1-.8.8H10"/><path d="M5 13.2H2.6a.8.8 0 0 1-.8-.8V10"/><path d="M7.5 4.6v5.8M4.6 7.5h5.8"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 15 15"><path d="M7.5 1.8 13.8 13.2H1.2Z"/><path d="M7.5 6.2v3.2M7.5 11.4v.1"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 15 15"><path d="M13.5 7.5a6 6 0 1 1-1.8-4.3"/><path d="M13.8 1.5v3.6h-3.6"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 15 15"><path d="M4.5 6.5 7.5 9.5 10.5 6.5"/></symbol>
+  <symbol id="i-layer" viewBox="0 0 15 15"><path d="M7.5 1.5 13.5 5 7.5 8.5 1.5 5Z"/><path d="M1.5 10 7.5 13.5 13.5 10"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 15 15"><path d="M2.5 4h10M6 4V2h3v2M4 4l.7 9h5.6L11 4"/></symbol>
+  <symbol id="i-table" viewBox="0 0 15 15"><rect x="1.5" y="2.5" width="12" height="10"/><path d="M1.5 6.2h12M6 6.2v6.3"/></symbol>
+  <symbol id="i-satellite" viewBox="0 0 15 15"><path d="M4.5 4.5 2 7M11 4.5 13.5 7M4.5 10.5 2 8M11 10.5 13.5 8"/><rect x="5" y="5" width="5" height="5"/><path d="M6.2 6.2h2.6v2.6H6.2z"/></symbol>
+  <symbol id="i-info" viewBox="0 0 15 15"><circle cx="7.5" cy="7.5" r="6"/><path d="M7.5 6.8v4.1M7.5 4.4v.1"/></symbol>
+  <symbol id="i-palette" viewBox="0 0 15 15"><circle cx="5.1" cy="5.4" r="2.1"/><circle cx="9.9" cy="5.4" r="2.1"/><circle cx="7.5" cy="10" r="2.1"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 15 15"><circle cx="7.5" cy="7.5" r="2.8"/><path d="M7.5 1.3v1.6M7.5 12.1v1.6M1.3 7.5h1.6M12.1 7.5h1.6M3.1 3.1l1.1 1.1M10.8 10.8l1.1 1.1M11.9 3.1l-1.1 1.1M4.2 10.8l-1.1 1.1"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 15 15"><path d="M12.4 9.5A5.4 5.4 0 0 1 5.5 2.6a5.5 5.5 0 1 0 6.9 6.9Z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 15 15"><rect x="1.5" y="2.2" width="12" height="8.2" rx="1"/><path d="M5 12.8h5M7.5 10.4v2.4"/></symbol>
+</svg>
+
+<div class="app" id="app">
+
+  <!-- ══════════════ 顶栏 ══════════════ -->
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 36 32" aria-hidden="true">
+        <path d="M3.2 15.8 C5.2 12.6 11.0 11.8 14.5 11.7 M23.0 11.9 C27.6 12.3 31.6 13.4 32.8 15.8"
+              fill="none" stroke="var(--accent)" stroke-width="1" opacity=".48"/>
+        <path d="M16.4 3.5 L10.0 19.5 L14.8 19.5 L18.2 9.2 Z"
+              fill="rgba(var(--accent-rgb), .18)" stroke="var(--accent)" stroke-width="1.6" stroke-linejoin="round"/>
+        <path d="M19.6 28.5 L26.0 12.5 L21.2 12.5 L17.8 22.8 Z"
+              fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+        <path d="M2.5 16.0 C4.5 20.2 31.5 20.2 33.5 16.0"
+              fill="none" stroke="var(--amber)" stroke-width="1.55" stroke-linecap="round"/>
+      </svg>
+      <div class="brand-text">
+        <span class="brand-name">SWOT 控制台</span>
+        <span class="brand-sub">卫星数据检索与下载</span>
+      </div>
+    </div>
+
+    <nav class="views" role="tablist" aria-label="主视图">
+      <button class="view-tab is-active" role="tab" data-view="search" aria-selected="true">
+        <svg class="ico"><use href="#i-target"/></svg>检索
+      </button>
+      <button class="view-tab" role="tab" data-view="catalog" aria-selected="false">
+        <svg class="ico"><use href="#i-stack"/></svg>数据集目录
+      </button>
+      <button class="view-tab" role="tab" data-view="queue" aria-selected="false">
+        <svg class="ico"><use href="#i-download"/></svg>下载队列
+        <span class="tab-badge" id="queueBadge" hidden>0</span>
+      </button>
+    </nav>
+
+    <div class="topbar-right">
+      <div class="mode-wrap">
+        <button class="icon-btn" id="modeBtn" title="外观模式（跟随系统）" aria-label="外观模式" aria-haspopup="true" aria-expanded="false">
+          <svg class="ico"><use id="modeBtnIcon" href="#i-monitor"/></svg>
+        </button>
+        <div class="theme-menu mode-menu" id="modeMenu" hidden role="menu" aria-label="外观模式">
+          <button class="theme-item mode-item" role="menuitemradio" aria-checked="false" data-mode-key="system"><svg class="ico"><use href="#i-monitor"/></svg><span class="theme-name">跟随系统</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+          <button class="theme-item mode-item" role="menuitemradio" aria-checked="false" data-mode-key="light"><svg class="ico"><use href="#i-sun"/></svg><span class="theme-name">浅色</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+          <button class="theme-item mode-item" role="menuitemradio" aria-checked="false" data-mode-key="dark"><svg class="ico"><use href="#i-moon"/></svg><span class="theme-name">深色</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+        </div>
+      </div>
+      <div class="theme-wrap">
+        <button class="icon-btn" id="themeBtn" title="主题颜色" aria-label="主题颜色" aria-haspopup="true" aria-expanded="false">
+          <svg class="ico"><use href="#i-palette"/></svg>
+        </button>
+        <div class="theme-menu" id="themeMenu" hidden role="menu" aria-label="主题颜色">
+          <button class="theme-item" role="menuitem" data-theme-key="cyan"><i class="theme-dot" style="--dot:#4FD6C8"></i><span class="theme-name">青色</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+          <button class="theme-item" role="menuitem" data-theme-key="violet"><i class="theme-dot" style="--dot:#A78BFA"></i><span class="theme-name">紫罗兰</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+          <button class="theme-item" role="menuitem" data-theme-key="jade"><i class="theme-dot" style="--dot:#34D399"></i><span class="theme-name">翠绿</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+          <button class="theme-item" role="menuitem" data-theme-key="amber-gold"><i class="theme-dot" style="--dot:#E8B04B"></i><span class="theme-name">琥珀金</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+          <button class="theme-item" role="menuitem" data-theme-key="rose"><i class="theme-dot" style="--dot:#F27D98"></i><span class="theme-name">玫瑰红</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+          <button class="theme-item" role="menuitem" data-theme-key="azure"><i class="theme-dot" style="--dot:#6CB6FF"></i><span class="theme-name">天蓝</span><svg class="ico-check" viewBox="0 0 15 15"><path d="M2.5 7.8 6 11.3 12.5 3.8"/></svg></button>
+        </div>
+      </div>
+      <div class="login-wrap">
+        <button class="auth-chip" id="authChip" title="NASA Earthdata 登录状态" aria-haspopup="dialog" aria-expanded="false">
+          <span class="auth-dot" id="authDot"></span>
+          <span class="auth-text" id="authText">检测中…</span>
+        </button>
+        <!-- 登录浮层（M5）：凭据缺失或被拒时点凭据章弹出；凭据只在内存完成一次登录 -->
+        <div class="login-pop" id="loginPop" hidden role="dialog" aria-label="Earthdata 登录">
+          <p class="login-title">Earthdata 登录</p>
+          <label class="login-field"><span>用户名</span><input class="input" id="loginUser" autocomplete="username"></label>
+          <label class="login-field"><span>密码</span><input class="input" id="loginPass" type="password" autocomplete="current-password"></label>
+          <p class="login-err" id="loginErr" hidden></p>
+          <label class="login-check"><input type="checkbox" id="loginPersist"><span>同时更新本机凭据（netrc）</span></label>
+          <button class="btn btn-primary btn-block" id="loginGo">登录</button>
+          <p class="login-hint">也可以设置环境变量 EARTHDATA_USERNAME / EARTHDATA_PASSWORD，或写入 netrc 后刷新本页。</p>
+        </div>
+      </div>
+      <button class="icon-btn" id="refreshCatalog" title="从 CMR 刷新数据集目录" aria-label="从 CMR 刷新数据集目录">
+        <svg class="ico"><use href="#i-refresh"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="body" id="appBody">
+
+    <!-- ══════════════ 左侧参数栏 ══════════════ -->
+    <aside class="panel" id="panel">
+      <div class="panel-scroll">
+
+        <section class="field-group">
+          <label class="field-label" for="collectionSelect">数据集</label>
+          <div class="select-wrap">
+            <select id="collectionSelect" class="select"></select>
+            <svg class="ico select-caret"><use href="#i-chevron"/></svg>
+          </div>
+          <p class="field-name-cn" id="collectionName">选择一个集合开始检索</p>
+          <div class="badge-row" id="collectionBadges"></div>
+        </section>
+
+        <section class="field-group">
+          <span class="field-label">空间范围</span>
+          <!-- 空间范围是**文件**：内置区域来自项目里的 regions/*.kml，
+               人工上传的 KML / GeoJSON 也落在同一个目录。
+               这里用下拉菜单选，另有上传 / 删除两个动作。 -->
+          <div class="region-row">
+            <div class="select-wrap">
+              <select id="regionSelect" class="select" aria-label="空间范围区域"></select>
+              <svg class="ico select-caret"><use href="#i-chevron"/></svg>
+            </div>
+            <button class="icon-btn" id="regionUpload" type="button"
+                    title="上传 KML / GeoJSON 区域文件" aria-label="上传区域文件">
+              <svg class="ico"><use href="#i-upload"/></svg>
+            </button>
+            <button class="icon-btn" id="regionDelete" type="button" disabled
+                    title="删除已上传的区域（内置区域不可删除）" aria-label="删除已上传区域">
+              <svg class="ico"><use href="#i-trash"/></svg>
+            </button>
+            <input type="file" id="regionFile" accept=".kml,.geojson,.json" hidden>
+          </div>
+          <div class="bbox-grid">
+            <label class="coord-inline"><span>西界</span><input type="number" id="bboxW" step="0.01" inputmode="decimal" placeholder="-180"></label>
+            <label class="coord-inline"><span>南界</span><input type="number" id="bboxS" step="0.01" inputmode="decimal" placeholder="-90"></label>
+            <label class="coord-inline"><span>东界</span><input type="number" id="bboxE" step="0.01" inputmode="decimal" placeholder="180"></label>
+            <label class="coord-inline"><span>北界</span><input type="number" id="bboxN" step="0.01" inputmode="decimal" placeholder="90"></label>
+          </div>
+          <p class="field-readout mono" id="bboxReadout"><span id="bboxDeg">—</span><span id="bboxKm">—</span></p>
+        </section>
+
+        <section class="field-group">
+          <label class="field-label" for="startDate">时间范围</label>
+          <div class="date-row">
+            <span class="date-field">
+              <input type="date" id="startDate" class="input" aria-label="开始日期">
+              <span class="date-iso" aria-hidden="true"></span>
+            </span>
+            <span class="date-sep">→</span>
+            <span class="date-field">
+              <input type="date" id="endDate" class="input" aria-label="结束日期">
+              <span class="date-iso" aria-hidden="true"></span>
+            </span>
+          </div>
+        </section>
+
+        <section class="field-group">
+          <label class="field-label" for="patternSelect">文件名过滤</label>
+          <div class="select-wrap">
+            <select id="patternSelect" class="select"></select>
+            <svg class="ico select-caret"><use href="#i-chevron"/></svg>
+          </div>
+          <details class="disclosure">
+            <summary>自定义通配 / cycle / pass</summary>
+            <div class="disclosure-body">
+              <input type="text" id="patternInput" class="input mono" placeholder="例如 *Reach*_013_AS_*">
+              <div class="track-row">
+                <label class="coord"><span>周期 cycle</span><input type="number" id="cycleInput" class="mono" placeholder="016" min="1" max="999"></label>
+                <label class="coord"><span>相对轨道 pass</span><input type="number" id="passInput" class="mono" placeholder="133" min="1" max="999"></label>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section class="field-group">
+          <div class="inline-field">
+            <label class="field-label" for="limitInput">单周期上限</label>
+            <input type="number" id="limitInput" class="input mono" value="200" min="1" max="2000" step="100">
+          </div>
+          <label class="toggle"><input type="checkbox" id="fullMeta"><span>完整元数据（含 MD5，较慢）</span></label>
+        </section>
+
+      </div>
+
+      <!-- 主操作吸底常驻：无论表单滚到哪一段，「执行检索」都在视口内 -->
+      <div class="panel-actions">
+        <button class="btn btn-primary btn-block" id="runSearch">
+          <svg class="ico"><use href="#i-search"/></svg><span>执行检索</span>
+        </button>
+        <button class="btn btn-ghost" id="resetFilters" title="恢复默认范围与参数（数据集不变）">重置</button>
+      </div>
+    </aside>
+
+    <!-- ══════════════ 主工作区 ══════════════ -->
+    <main class="canvas">
+
+      <!-- ── 视图：检索 ── -->
+      <section class="view view-search" data-view="search">
+
+        <!-- 左列：覆盖矩阵（导航主干）+ 命中统计 -->
+        <div class="left-col">
+
+        <!-- 覆盖矩阵：这一屏的导航主干，放在左上第一眼 -->
+        <figure class="panel-card matrix-card" id="matrixCard">
+          <!-- 矩阵卡是主角，它的卡头用字排版而不是图标+文字：
+               图标会把标题文字推到 x≈325，而卡内正文都在 x≈301，
+               同一张卡里出现两条左锚线。去掉图标，全卡共用 301 这条。 -->
+          <figcaption class="card-head">
+            <span class="card-title card-title-lead">覆盖矩阵</span>
+            <span class="matrix-stat">
+              <b id="matrixFilled">—</b><span class="matrix-stat-unit">格有覆盖</span>
+              <span class="matrix-stat-sep">·</span>
+              <span class="matrix-stat-sub" id="matrixMeta">轨道 × 周期</span>
+            </span>
+            <!-- 筛选态的出口要放在**点格子的地方**：
+                 出口在「命中文件」卡里，用户点完格子还得把眼睛移过去找。
+                 只在筛选生效时出现，平时不占卡头。 -->
+            <button class="btn btn-ghost btn-sm matrix-clear" id="matrixClear" type="button"
+                    hidden title="取消这一格的筛选，回到全部命中数据">显示全部</button>
+          </figcaption>
+          <div class="matrix-scroll" id="matrixScroll">
+            <div class="matrix-empty" id="matrixEmpty">
+              <!-- 未检索时画的是一张真正的空网格：周期轴 + 空的行格。
+                   空框读起来是占位板，网格才读得出「矩阵」这个形状 -->
+              <div class="axis-skeleton" id="axisSkeleton" hidden>
+                <div class="axis-skel-head">
+                  <span class="axis-skel-corner">pass</span>
+                  <span class="axis-skel-cols" id="axisSkelCols"></span>
+                </div>
+                <div class="axis-skel-body" id="axisSkelBody"></div>
+              </div>
+              <p id="matrixEmptyText">时间窗内的 21 天周期轴已就位，执行检索后填入各轨道的覆盖情况</p>
+            </div>
+            <table class="matrix" id="matrixTable" hidden>
+              <thead>
+                  <tr class="matrix-ax">
+                    <th class="corner" rowspan="2">pass</th>
+                    <th class="ax" id="matrixAx" colspan="3">21 天周期</th>
+                  </tr>
+                  <tr id="matrixHead"></tr>
+                </thead>
+                <tbody id="matrixBody"></tbody>
+              </table>
+            </div>
+            <div class="matrix-foot">
+              <p class="matrix-scope" id="matrixScope" hidden></p>
+              <div class="matrix-legend" id="matrixLegend" hidden>
+                <span class="legend-item"><i class="sw sw-empty">·</i>无覆盖</span>
+                <span class="legend-scale">
+                  <i class="legend-bar"></i>
+                  <em>少</em><em>多</em>
+                </span>
+              </div>
+            </div>
+          </figure>
+
+          <!-- 命中统计：检索后才有，未检索时整块收起 -->
+          <section class="panel-card hits-card" id="hitsCard" hidden>
+            <div class="card-head">
+              <span class="card-title"><svg class="ico"><use href="#i-stack"/></svg>命中统计</span>
+              <span class="card-meta" id="hitsMeta">—</span>
+            </div>
+            <div class="metrics" id="metrics">
+              <div class="metric" id="mHits">
+                <span class="metric-label">命中文件</span>
+                <span class="metric-value" data-value>—</span>
+                <span class="metric-foot" id="mHitsFoot">等待检索</span>
+              </div>
+              <div class="metric" id="mVolume">
+                <span class="metric-label">命中体量</span>
+                <span class="metric-value" data-value>—</span>
+                <span class="metric-foot" id="mVolumeFoot">等待检索</span>
+              </div>
+              <div class="metric is-wide" id="mCycles">
+                <span class="metric-label">覆盖周期</span>
+                <span class="metric-value" data-value>—</span>
+                <span class="metric-foot" id="mCyclesFoot">等待检索</span>
+              </div>
+            </div>
+          </section>
+
+        </div>
+
+        <!-- 中列：命中文件在上，轨道覆盖板作为空间参照带压在下 -->
+        <div class="center-col">
+
+        <!-- 命中文件：检索结果的主体 -->
+        <section class="panel-card results-card">
+          <div class="card-head">
+            <span class="card-title"><svg class="ico"><use href="#i-table"/></svg>命中文件
+            </span>
+            <div class="card-tools">
+              <span class="card-meta" id="resultsMeta">—</span>
+              <button class="btn btn-ghost btn-sm" id="selectAll">全选</button>
+              <button class="btn btn-primary btn-sm" id="queueSelected" disabled>
+                <svg class="ico"><use href="#i-download"/></svg><span>加入队列</span>
+              </button>
+            </div>
+          </div>
+          <!-- 筛选条：矩阵格筛选生效时出现。
+               说清「现在看的是子集」（几条 / 共几条），并给一个看得见的出口——
+               早前唯一的出口是「再点一次同一格」，用户忘了自己点过哪一格就回不来了。 -->
+          <div class="filter-bar" id="resultsFilter" hidden>
+            <span class="filter-note" id="filterNote"></span>
+            <button class="btn btn-ghost btn-sm" id="showAll" type="button">显示全部</button>
+          </div>
+          <div class="table-scroll" id="tableScroll">
+            <table class="grid results-grid" id="resultsTable">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" id="checkAll" aria-label="全选"></th>
+                  <th class="col-orbit">pass</th>
+                  <th class="col-tile" title="瓦片编号或区域代码">区域</th>
+                  <th class="col-time sortable" data-sort="start">起始时间</th>
+                  <th class="col-cycle sortable" data-sort="cycle">周期</th>
+                  <th class="col-size sortable" data-sort="size">体积</th>
+                </tr>
+              </thead>
+              <tbody id="resultsBody"></tbody>
+            </table>
+            <div class="table-more" id="resultsMore" hidden>
+              <button class="btn btn-ghost btn-sm" id="loadMoreResults" type="button">再显示 600 条</button>
+              <span class="table-more-note" id="resultsMoreNote"></span>
+            </div>
+            <div class="table-empty" id="resultsEmpty">
+              <svg class="ico ico-lg"><use href="#i-search"/></svg>
+              <p id="resultsEmptyText">还没有检索结果</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 轨道覆盖板：空间上下文，压在底部当参照带 -->
+        <figure class="panel-card plate-card" id="plateCard">
+          <figcaption class="card-head">
+            <span class="card-title"><svg class="ico"><use href="#i-globe"/></svg>轨道覆盖板</span>
+            <span class="card-tools">
+              <!-- 覆盖板交互：框选范围 / 回到范围 / 显示全球。
+                   三件事都是「看哪儿」的操作，不该混在查询条件里。 -->
+              <button class="icon-btn plate-tool" id="plateDraw" type="button"
+                      title="框选范围：在图上拖出一个矩形，它会成为新的空间范围"
+                      aria-label="框选范围" aria-pressed="false">
+                <svg class="ico"><use href="#i-target"/></svg>
+              </button>
+              <button class="icon-btn plate-tool" id="plateFit" type="button"
+                      title="回到当前空间范围" aria-label="回到当前空间范围">
+                <svg class="ico"><use href="#i-fit"/></svg>
+              </button>
+              <button class="icon-btn plate-tool" id="plateWorld" type="button"
+                      title="显示全球" aria-label="显示全球">
+                <svg class="ico"><use href="#i-globe"/></svg>
+              </button>
+            </span>
+            <!-- 底图选择器**自成一组**，不与视图工具挤在同一行：
+                 覆盖板在右栏里只有 190–440px 宽，四组控件一行塞不下，
+                 挤在一起时选择器被压到 50px（实测 1100px 视口），选项文字全被切掉。 -->
+            <span class="plate-base">
+              <label class="plate-base-label" for="plateBaseSelect">底图</label>
+              <select class="mini-select" id="plateBaseSelect" aria-label="覆盖板底图图层">
+                <optgroup label="离线内置">
+                  <option value="vector">离线矢量</option>
+                </optgroup>
+                <optgroup label="开源地图与 NASA 影像">
+                  <option value="osm">OpenStreetMap 标准图</option>
+                  <option value="osm-de">OpenStreetMap 国际清晰图</option>
+                  <option value="osm-hot">OSM 人道主义地图</option>
+                  <option value="cyclosm">CyclOSM 地形等高线</option>
+                  <option value="nasa-bluemarble">NASA Blue Marble 地形海深</option>
+                  <option value="nasa-viirs">NASA VIIRS 真彩色影像</option>
+                </optgroup>
+                <optgroup label="公开卫星与专题底图">
+                  <option value="esri">Esri 卫星影像</option>
+                  <option value="esri-topo">Esri 世界地形图</option>
+                  <option value="esri-shaded">Esri 地形晕渲图</option>
+                  <option value="esri-phys">Esri 自然地理底图</option>
+                  <option value="esri-ocean">Esri 海洋与海底地形</option>
+                  <option value="esri-natgeo">National Geographic 地图</option>
+                  <option value="esri-dark">Esri 深色灰底图</option>
+                  <option value="esri-light">Esri 浅色灰底图</option>
+                </optgroup>
+                <optgroup label="自定义">
+                  <option value="custom">自定义 XYZ 瓦片…</option>
+                </optgroup>
+              </select>
+            </span>
+          </figcaption>
+          <div class="plate-wrap" id="plateWrap">
+            <svg class="plate" id="plate" viewBox="0 0 800 200" preserveAspectRatio="xMidYMid meet"></svg>
+            <!-- 经度标注排在地图上沿，底沿整条留给比例尺与投影注记：
+                 两层都挤在底沿时会互相压字（实测纵向重叠 4.2px）。 -->
+            <div class="plate-annot plate-annot-bl">
+              <i class="plate-scalebar" id="plateScaleBar"></i>
+              <span id="plateScaleText">—</span>
+            </div>
+            <div class="plate-annot plate-annot-br">
+              <span id="plateCenter">—</span>
+              <span id="plateProj">—</span>
+            </div>
+            <div class="plate-loading" id="plateLoading" hidden></div>
+            <div class="plate-empty" id="plateEmpty">
+              <svg class="ico ico-xl"><use href="#i-target"/></svg>
+              <p>先选数据集与空间范围<br>再执行检索</p>
+            </div>
+          </div>
+          <!-- 页脚：上排状态（命中数 / 瓦片加载情况），下排归属声明。
+               两样东西各占整行：并排放不下时署名会被省略号砍掉，
+               而瓦片服务的署名声明是使用条件——截断等于没挂。 -->
+          <div class="plate-foot" hidden>
+            <span class="plate-status" id="plateMeta">在覆盖板上拖动可调整空间范围</span>
+            <span class="plate-credit" id="plateCredit" data-legal="1">Natural Earth 10m/50m · 离线内置</span>
+            <div class="plate-custom" id="plateCustomRow" hidden>
+              <input class="input" id="plateCustomUrl" type="text" spellcheck="false"
+                     placeholder="XYZ 瓦片模板，支持 {z} {x} {y} {-y} {s} 占位" aria-label="自定义 XYZ 瓦片模板">
+            </div>
+          </div>
+        </figure>
+
+        </div>
+
+        <!-- 右栏：查询条件 → 相位环 → 周期轴 → 在线集合，贯穿整列 -->
+        <div class="rail">
+          <!-- 查询条件：始终是事实，不放「—」占位 -->
+          <section class="panel-card query-card">
+            <div class="card-head">
+              <span class="card-title"><svg class="ico"><use href="#i-target"/></svg>本次查询</span>
+            </div>
+            <dl class="query-list">
+              <div class="query-row"><dt>数据集</dt><dd id="qCollection" class="mono-cell">—</dd></div>
+              <div class="query-row"><dt>空间范围</dt><dd id="qBbox" class="mono-cell">—</dd></div>
+              <div class="query-row"><dt>时间范围</dt><dd id="qTime" class="mono-cell">—</dd></div>
+            </dl>
+          </section>
+
+          <!-- 21 天相位环 -->
+          <figure class="panel-card phase-card" id="mPhase">
+            <div class="card-head">
+              <span class="card-title"><svg class="ico"><use href="#i-clock"/></svg>21 天相位</span>
+            </div>
+            <div class="phase-ring-wrap">
+              <div class="phase-ring-box">
+                <svg class="phase-ring" id="phaseRing" viewBox="0 0 120 120" aria-hidden="true"></svg>
+                <div class="phase-core">
+                  <span class="metric-value" data-value>—</span>
+                  <span class="phase-core-sub">相位</span>
+                </div>
+              </div>
+            </div>
+            <div class="phase-legend">
+              <span><i class="sw sw-done"></i>已过</span>
+              <span><i class="sw sw-now"></i>当前</span>
+              <span><i class="sw sw-todo"></i>未到</span>
+            </div>
+            <span class="metric-foot phase-foot" id="mPhaseFoot">等待检索</span>
+          </figure>
+
+          <!-- 21 天周期轴：每个周期的实际文件数，和矩阵的列轴对得上 -->
+          <section class="panel-card cycle-card" id="cycleCard">
+            <div class="card-head">
+              <span class="card-title"><svg class="ico"><use href="#i-grid"/></svg>周期轴</span>
+            </div>
+            <ul class="cycle-list" id="cycleList"></ul>
+          </section>
+
+          <!-- 在线集合 -->
+          <div class="metric metric-plain" id="mCollections">
+            <span class="metric-label">在线集合</span>
+            <span class="metric-value" data-value>—</span>
+            <span class="metric-foot">PO.DAAC · Version D 现行</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── 视图：数据集目录 ── -->
+      <section class="view" data-view="catalog" hidden>
+        <div class="panel-card catalog-card">
+          <div class="card-head">
+            <span class="card-title"><svg class="ico"><use href="#i-stack"/></svg>PO.DAAC 数据集目录</span>
+            <div class="card-tools">
+              <div class="search-box">
+                <svg class="ico"><use href="#i-search"/></svg>
+                <input type="search" id="catalogSearch" placeholder="搜索短名或用途" aria-label="搜索数据集">
+              </div>
+              <label class="toggle"><input type="checkbox" id="showLegacy"><span>显示遗留版本</span></label>
+              <span class="card-meta" id="catalogMeta">—</span>
+            </div>
+          </div>
+          <!-- 目录页的收尾：一条摘要说明这批集合由什么构成，
+               否则它只是一张通栏表格，没有回答「该怎么选」 -->
+          <div class="catalog-summary" id="catalogSummary"></div>
+          <div class="table-scroll">
+            <table class="grid catalog-grid">
+              <thead>
+                <tr>
+                  <th class="col-name">集合</th>
+                  <th class="col-cn">中文名</th>
+                  <th class="col-fmt">格式</th>
+                  <th class="col-cov">覆盖</th>
+                  <th class="col-sum">说明</th>
+                  <th class="col-act">操作</th>
+                </tr>
+              </thead>
+              <tbody id="catalogBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── 视图：下载队列 ── -->
+      <section class="view view-queue" data-view="queue" hidden>
+        <div class="panel-card queue-card" id="queueCard">
+          <div class="card-head">
+            <span class="card-title"><svg class="ico"><use href="#i-download"/></svg>下载队列</span>
+            <div class="card-tools">
+              <span class="card-meta" id="queueMeta">—</span>
+              <button class="btn btn-ghost btn-sm" id="clearQueue" title="清空队列中的全部任务（已完成文件不动；选中部分行时改为删除所选）">清空队列</button>
+              <button class="btn btn-ghost btn-sm" id="pauseQueue" title="把排队中和下载中的任务全部停下（已下载部分保留，可随时继续）">全部暂停</button>
+              <button class="btn btn-ghost btn-sm" id="resumeQueue" title="把所有已暂停的任务一起继续（从已下载的位置断点续传）">全部继续</button>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="grid queue-grid" id="queueTable">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" id="queueCheckAll" aria-label="全选队列"></th>
+                  <th class="col-file">文件</th>
+                  <th class="col-status">状态</th>
+                  <th class="col-size">体积</th>
+                  <th class="col-prog">进度</th>
+                </tr>
+              </thead>
+              <tbody id="queueBody"></tbody>
+            </table>
+            <div class="table-empty" id="queueEmpty">
+              <!-- 空态只讲三件事：现在什么状态、接下来怎么做、唯一的主动作。
+                   空表头与占位骨架行是噪声，不摆 -->
+              <div class="queue-drop">
+                <svg class="ico ico-xl"><use href="#i-download"/></svg>
+                <p class="empty-title">队列是空的</p>
+                <ol class="empty-steps">
+                  <li>在「检索」里选数据集，划出空间范围</li>
+                  <li>执行检索，用覆盖矩阵按轨道 × 周期定位</li>
+                  <li>勾选文件加入队列，这里开始显示进度</li>
+                </ol>
+                <button class="btn btn-primary btn-sm" id="goSearch">去检索文件</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 下载环境：把「能不能下、下到哪、还剩多少盘」讲清楚 -->
+        <aside class="panel-card env-card">
+          <div class="card-head">
+            <span class="card-title"><svg class="ico"><use href="#i-info"/></svg>下载环境</span>
+          </div>
+          <dl class="env-list" id="envList">
+            <div class="env-row"><dt>Earthdata 凭据</dt><dd id="envAuth">—</dd></div>
+            <div class="env-row"><dt>下载目录</dt><dd id="envRoot" class="mono-cell">—</dd></div>
+            <div class="env-row"><dt>磁盘剩余</dt><dd id="envDisk">—</dd></div>
+            <div class="env-row"><dt>下载后端</dt><dd id="envBackend">—</dd></div>
+          </dl>
+        </aside>
+      </section>
+    </main>
+  </div>
+
+  <!-- ══════════════ 右侧下载抽屉 ══════════════ -->
+  <aside class="drawer" id="drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <span class="card-title"><svg class="ico"><use href="#i-download"/></svg>下载进度</span>
+      <button class="icon-btn" id="closeDrawer" aria-label="关闭下载面板">
+        <svg class="ico"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- 矩阵格的自绘轻提示：原生 title 要悬停一秒、样式由系统决定、鼠标一动就没 -->
+  <div class="cell-tip" id="cellTip" role="tooltip" hidden></div>
+
+  <!-- 提示条 -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

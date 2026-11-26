@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  内置空间范围：雅鲁藏布江大峡谷
+  这份 KML 是**事实源**：服务端启动时读它，代码里不再另存一份 bbox。
+  改范围就改这个文件，不用动代码。
+-->
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>雅鲁藏布江大峡谷</name>
+    <description>大拐弯至墨脱一带，HR 陆地水文覆盖的关键区段</description>
+    <Placemark>
+      <name>雅鲁藏布江大峡谷</name>
+      <description>大拐弯至墨脱一带，HR 陆地水文覆盖的关键区段</description>
+      <Polygon>
+        <tessellate>1</tessellate>
+        <outerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              91.0,27.5,0 96.5,27.5,0 96.5,30.5,0 91.0,30.5,0 91.0,27.5,0
+            </coordinates>
+          </LinearRing>
+        </outerBoundaryIs>
+      </Polygon>
+    </Placemark>
+  </Document>
+</kml>

@@ -1,0 +1,1 @@
+earthaccess>=0.19.0
