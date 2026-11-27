@@ -206,14 +206,20 @@ def _cycle_windows(start: str, end: str) -> list[CycleWindow]:
         return []
     if e < s:
         s, e = e, s
-    idx = (s - CYCLE_EPOCH).days // CYCLE_DAYS
+    if e < CYCLE_EPOCH:
+        return []
     out: list[CycleWindow] = []
+    if s < CYCLE_EPOCH:
+        pre_end = min(e, CYCLE_EPOCH - timedelta(days=1))
+        out.append(CycleWindow(0, s.isoformat(), pre_end.isoformat()))
+    s_eff = max(s, CYCLE_EPOCH)
+    idx = (s_eff - CYCLE_EPOCH).days // CYCLE_DAYS
     while True:
         c0 = CYCLE_EPOCH + timedelta(days=CYCLE_DAYS * idx)
-        c1 = c0 + timedelta(days=CYCLE_DAYS)
-        if c0 >= e:
+        if c0 > e:
             break
-        out.append(CycleWindow(idx + 1, max(c0, s).isoformat(), min(c1, e).isoformat()))
+        c1 = c0 + timedelta(days=CYCLE_DAYS - 1)
+        out.append(CycleWindow(idx + 1, max(c0, s_eff).isoformat(), min(c1, e).isoformat()))
         idx += 1
     return out
 
@@ -226,6 +232,8 @@ def _entry_cycle(entry: dict[str, Any]) -> int:
     try:
         d = datetime.strptime(stamp[:8], "%Y%m%d").date()
     except ValueError:
+        return 0
+    if d < CYCLE_EPOCH:
         return 0
     return (d - CYCLE_EPOCH).days // CYCLE_DAYS + 1
 
@@ -267,14 +275,21 @@ def _cmr_query_params(
 
 
 def _cmr_window_query(
-    query: SearchQuery, start: str, end: str, page_size: int, attempts: int = 2
+    query: SearchQuery,
+    start: str,
+    end: str,
+    page_size: int,
+    attempts: int = 2,
+    max_items: int = 0,
 ) -> tuple[int, list[dict[str, Any]]]:
     """查一个时间窗，返回 (命中总数, 取回的条目)。
 
     CMR 的响应时间波动很大（同一批请求里出现过 7 秒和 87 秒），
     所以失败的窗口要重试一次；两次都失败才放弃那个窗口。
     """
-    params = _cmr_query_params(query, start, end, page_size)
+    eff_page_size = min(page_size, max_items) if max_items > 0 else page_size
+    eff_page_size = max(1, min(eff_page_size, 2000))
+    params = _cmr_query_params(query, start, end, eff_page_size)
     url = CMR_GRANULES_URL + "?" + urllib.parse.urlencode(params)
     headers = {"User-Agent": "swot-console/1.0", "Accept": "application/json"}
     last_error: Exception | None = None
@@ -294,6 +309,9 @@ def _cmr_window_query(
 
                 page = payload.get("feed", {}).get("entry", []) or []
                 entries.extend(page)
+                if max_items > 0 and len(entries) >= max_items:
+                    entries = entries[:max_items]
+                    break
                 # 已经把命中总数取完就别再翻页：多一次请求就是多几秒
                 if not page or not search_after or (hits and len(entries) >= hits):
                     break
@@ -309,11 +327,13 @@ def _cmr_window_query(
 
 
 def _safe_window_query(
-    query: SearchQuery, window: CycleWindow, page_size: int
+    query: SearchQuery, window: CycleWindow, page_size: int, max_items: int = 0
 ) -> tuple[int, list[dict[str, Any]], str]:
     """查一个周期窗口，失败时返回错误说明而不是抛异常。"""
     try:
-        hits, entries = _cmr_window_query(query, window.start, window.end, page_size)
+        hits, entries = _cmr_window_query(
+            query, window.start, window.end, page_size, max_items=max_items
+        )
         return hits, entries, ""
     except Exception as exc:  # noqa: BLE001
         return 0, [], str(exc)
@@ -335,13 +355,16 @@ def _cmr_fetch(query: SearchQuery) -> CmrFetch:
     fetch = CmrFetch()
     windows = _cycle_windows(query.start, query.end) if query.start and query.end else []
     # 单个周期窗口的取样上限：窗口内超出这个数的部分会被标注为「样本值」
-    page_size = max(50, min(int(query.limit or 300), 2000))
+    per_cycle_limit = max(1, min(int(query.limit), 2000)) if (query.limit and int(query.limit) > 0) else 0
+    page_size = per_cycle_limit if per_cycle_limit else CMR_PAGE_SIZE
 
     if len(windows) <= 1:
         # 时间窗不足一个周期，或没给时间范围：一次查询即可
         start = windows[0].start if windows else query.start
         end = windows[0].end if windows else query.end
-        hits, entries = _cmr_window_query(query, start, end, page_size)
+        hits, entries = _cmr_window_query(
+            query, start, end, page_size, max_items=per_cycle_limit
+        )
         fetch.entries = entries
         fetch.total = len(entries) if hits <= len(entries) else hits
         fetch.complete = len(entries) >= hits
@@ -353,7 +376,7 @@ def _cmr_fetch(query: SearchQuery) -> CmrFetch:
     with ThreadPoolExecutor(max_workers=CMR_WINDOW_WORKERS) as pool:
         results = list(
             pool.map(
-                lambda w: _safe_window_query(query, w, page_size),
+                lambda w: _safe_window_query(query, w, page_size, max_items=per_cycle_limit),
                 windows,
             )
         )
@@ -492,6 +515,12 @@ def _granule_from_entry(entry: dict[str, Any], collection: str) -> Granule:
         meta.start = start
     if end:
         meta.end = end
+    if not meta.cycle and meta.start:
+        from .granule import _cycle_from_date, _parse_ts  # noqa: PLC0415
+
+        parsed_d = _parse_ts(meta.start)
+        if parsed_d is not None:
+            meta.cycle, meta.phase = _cycle_from_date(parsed_d)
 
     bbox = _boxes_to_bbox(entry.get("boxes"))
     if not bbox:

@@ -20,11 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from swot_tool.ota.config import validate_github_repo, validate_url
+from swot_tool.ota.config import DEFAULT_GITHUB_REPO, validate_github_repo, validate_url
 from swot_tool.ota.manifest import parse_semver
 
 MANAGED_DIRS = ("swot_tool", "web", "scripts")
-MANAGED_ROOT_FILES = ("run.py", "requirements.txt", "README.md", "LICENSE")
+MANAGED_ROOT_FILES = ("run.py", "requirements.txt", "README.md", "LICENSE", "test_environment.py")
 EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".git", ".pytest_cache", "dist", "SWOT_data", "uploads"})
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 
@@ -95,7 +95,7 @@ def build_release(
     version: str | None = None,
     repo: str = "",
     base_url: str = "",
-    min_python: str = "3.10",
+    min_python: str = "3.12",
     notes: str = "",
     prerelease: bool = False,
 ) -> dict[str, object]:
@@ -112,6 +112,15 @@ def build_release(
     sha_path = out_dir / f"{zip_name}.sha256"
     manifest_path = out_dir / "ota-manifest.json"
 
+    if base_url.strip():
+        asset_url = validate_url(base_url.strip()).rstrip("/") + f"/{zip_name}"
+    else:
+        effective_repo = repo.strip() or DEFAULT_GITHUB_REPO.strip()
+        if not effective_repo:
+            raise ValueError("必须指定 --repo 或 --base-url")
+        clean_repo = validate_github_repo(effective_repo)
+        asset_url = f"https://github.com/{clean_repo}/releases/download/{tag_name}/{zip_name}"
+
     files = list(_iter_managed_files(project_root))
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for abs_path, arcname in files:
@@ -120,14 +129,6 @@ def build_release(
     digest = _sha256_file(zip_path)
     size_bytes = zip_path.stat().st_size
     sha_path.write_text(f"{digest}  {zip_name}\n", encoding="utf-8")
-
-    if base_url.strip():
-        asset_url = validate_url(base_url.strip()).rstrip("/") + f"/{zip_name}"
-    elif repo.strip():
-        clean_repo = validate_github_repo(repo.strip())
-        asset_url = f"https://github.com/{clean_repo}/releases/download/{tag_name}/{zip_name}"
-    else:
-        asset_url = f"https://example.invalid/releases/download/{tag_name}/{zip_name}"
 
     manifest = {
         "version": ver,
@@ -161,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", default="", help="覆盖版本号（默认读取 swot_tool/__init__.py）")
     parser.add_argument("--repo", default="", help="GitHub 仓库（owner/repo），用于生成 Release 下载 URL")
     parser.add_argument("--base-url", default="", help="自定义静态文件托管 HTTPS 基础 URL")
-    parser.add_argument("--min-python", default="3.10", help="最低 Python 版本要求")
+    parser.add_argument("--min-python", default="3.12", help="最低 Python 版本要求")
     parser.add_argument("--notes", default="", help="更新说明正文")
     parser.add_argument("--notes-file", default="", help="从文件读取更新说明")
     parser.add_argument("--prerelease", action="store_true", help="标记为预发布版本")

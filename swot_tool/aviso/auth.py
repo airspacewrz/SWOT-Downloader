@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ..auth import persist_netrc_entry
 from . import http as aviso_http
+from . import tds as aviso_tds
 
 ENV_USER = "AVISO_USERNAME"
 ENV_PASS = "AVISO_PASSWORD"
@@ -172,37 +174,70 @@ def credential_sources() -> list[dict[str, Any]]:
 
 
 def _persist_netrc(username: str, password: str) -> list[Path]:
-    """把 AVISO+ 凭据写入 ``~/.netrc`` 与 ``~/_netrc``，保留既有 Earthdata 等主机条目。"""
-    written: list[Path] = []
-    for path in (Path.home() / ".netrc", Path.home() / "_netrc"):
+    """把 AVISO+ 凭据写入本机 netrc，保留既有 Earthdata、default 与宏条目。"""
+    return persist_netrc_entry(NETRC_HOST, username, password)
+
+
+def _first_cached_file_url(client: aviso_tds.TdsClient) -> str:
+    """尝试从本地 TDS 缓存中找出一个真实文件 URL（零网络请求）。"""
+    cdir = client.cache_dir
+    if not cdir.is_dir():
+        return ""
+    try:
+        candidates = sorted(
+            cdir.glob("*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return ""
+    for path in candidates:
         try:
-            hosts: dict[str, tuple[str, str, str]] = {}
-            if path.exists():
-                try:
-                    hosts = dict(netrc.netrc(str(path)).hosts)
-                except (OSError, netrc.NetrcParseError):
-                    hosts = {}
-            hosts[NETRC_HOST] = (username, "", password)
-            lines: list[str] = []
-            for host, entry in hosts.items():
-                user, account, pwd = entry
-                lines.append(f"machine {host}")
-                if user:
-                    lines.append(f"\tlogin {user}")
-                if account:
-                    lines.append(f"\taccount {account}")
-                if pwd:
-                    lines.append(f"\tpassword {pwd}")
-                lines.append("")
-            path.write_text("\n".join(lines), encoding="utf-8")
-            written.append(path)
-        except OSError:
+            import json  # noqa: PLC0415
+
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            url = str(payload.get("url") or "")
+            body = str(payload.get("body") or "")
+            if "/cycle_" in url and body:
+                entries = aviso_tds.parse_cycle_datasets(body)
+                if entries and entries[0].download_url:
+                    return entries[0].download_url
+        except Exception:  # noqa: BLE001
             continue
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    return written
+    return ""
+
+
+def _resolve_probe_url(refresh: bool = False) -> str:
+    """优先从 TDS 目录（先读缓存，必要时刷新远端）取真实文件 URL，失败回退 DEFAULT_PROBE_URL。"""
+    client = aviso_tds.TdsClient()
+    if not refresh:
+        cached_url = _first_cached_file_url(client)
+        return cached_url or DEFAULT_PROBE_URL
+
+    try:
+        versions = [v for v in client.list_versions(refresh=True) if v]
+        for ver in sorted(versions, reverse=True):
+            subs = client.list_subproducts(ver, refresh=True)
+            sub = "Basic" if "Basic" in subs else (subs[0] if subs else "")
+            if not sub:
+                continue
+            layout = client.list_subproduct_layout(ver, sub, refresh=True)
+            for branch in ("reproc", "forward", ""):
+                cycles = layout.get(branch) or []
+                if not cycles:
+                    continue
+                for cyc in (cycles[-1], cycles[0]):
+                    entries = client.fetch_cycle_entries(ver, sub, branch, cyc, refresh=True)
+                    if entries and entries[0].download_url:
+                        return entries[0].download_url
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_PROBE_URL
+
+
+def _head_status(sess: Any, url: str) -> int:
+    with sess.head(url, timeout=20, allow_redirects=True) as resp:
+        return int(getattr(resp, "status_code", 0) or 0)
 
 
 def verify_credentials(
@@ -216,10 +251,13 @@ def verify_credentials(
     """向 AVISO+ fileServer 发带凭据的 HEAD 请求校验账号与订阅状态。"""
     factory = session_factory or aviso_http.AvisoSession
     sess = factory(username, password)
-    url = probe_url or DEFAULT_PROBE_URL
+    url = probe_url or _resolve_probe_url(refresh=False)
     try:
-        with sess.head(url, timeout=20, allow_redirects=True) as resp:
-            status = int(getattr(resp, "status_code", 0) or 0)
+        status = _head_status(sess, url)
+        if status == 404 and probe_url is None:
+            refreshed_url = _resolve_probe_url(refresh=True)
+            if refreshed_url and refreshed_url != url:
+                status = _head_status(sess, refreshed_url)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return AvisoAuthResult(
             ok=False,

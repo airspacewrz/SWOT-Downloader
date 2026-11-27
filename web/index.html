@@ -136,7 +136,10 @@
             </div>
             <button type="button" class="btn btn-sm btn-ghost" id="otaCheckBtn">检查更新</button>
           </div>
-          <div class="ota-alert" id="otaAlert" hidden></div>
+          <div class="ota-alert" id="otaAlert" hidden>
+            <span class="ota-alert-msg" id="otaAlertMsg"></span>
+            <button type="button" class="btn btn-sm btn-ghost ota-ack-btn" id="otaAckBtn" hidden>知道了</button>
+          </div>
           <div class="ota-release" id="otaReleaseBox" hidden>
             <div class="ota-rel-head">
               <strong id="otaRelVer"></strong>

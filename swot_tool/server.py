@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import queue
 import socket
 import sys
@@ -36,10 +37,47 @@ from .download import (
     earthaccess_available,
     reveal_in_file_manager,
     runtime_warnings,
+    sanitize_collection_name,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
+MAX_JSON_BODY_BYTES = 20 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_BIND_HOSTS = frozenset({"", "0.0.0.0", "::", "[::]"})
+
+
+class _RequestError(Exception):
+    """客户端请求校验失败（返回明确 4xx 状态码）。"""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _parse_host_header(raw_host: str) -> str:
+    """从 HTTP Host 头中提取小写主机名（去掉端口与 IPv6 方括号）。"""
+    host = (raw_host or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        if end == -1:
+            return ""
+        return host[1:end]
+    if ":" in host:
+        return host.split(":", 1)[0]
+    return host
+
+
+def _existing_disk_root(path: Path) -> Path:
+    """沿目录树向上定位用于查询剩余磁盘空间的已存在路径。"""
+    resolved = path.expanduser().resolve()
+    for candidate in (resolved, *resolved.parents):
+        if candidate.exists():
+            return candidate
+    return ROOT
 
 # 空间范围不在代码里：内置区域是 regions/ 目录下的 KML 文件，
 # 人工上传的 KML / GeoJSON 也落在同一个目录。
@@ -174,15 +212,78 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self._send_bytes(body, "application/json; charset=utf-8", status)
 
+    def _bound_host(self) -> str:
+        raw = getattr(self.server, "bind_host", None)
+        if raw is None:
+            raw = self.server.server_address[0]
+        return _parse_host_header(str(raw or ""))
+
+    def _allowed_hosts(self) -> set[str] | None:
+        bound = self._bound_host()
+        if bound in _WILDCARD_BIND_HOSTS:
+            return None
+        return set(_LOOPBACK_HOSTS) | {bound}
+
+    def _check_host(self) -> str:
+        req_host = _parse_host_header(self.headers.get("Host") or "")
+        if not req_host:
+            raise _RequestError(403, "拒绝非法 Host 请求")
+        allowed = self._allowed_hosts()
+        if allowed is not None and req_host not in allowed:
+            raise _RequestError(403, "拒绝非法 Host 请求")
+        return req_host
+
+    def _check_post_security(self) -> None:
+        req_host = self._check_host()
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+            raise _RequestError(403, "拒绝跨站请求")
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                raise _RequestError(403, "拒绝跨站请求")
+            parsed_origin = urlparse(origin)
+            scheme = parsed_origin.scheme.lower()
+            orig_host = (parsed_origin.hostname or "").lower()
+            try:
+                orig_port = parsed_origin.port
+            except ValueError as exc:
+                raise _RequestError(403, "拒绝跨站请求") from exc
+            if orig_port is None:
+                orig_port = 443 if scheme == "https" else (80 if scheme == "http" else -1)
+            server_port = int(self.server.server_address[1])
+            allowed = self._allowed_hosts()
+            host_ok = (orig_host == req_host) if allowed is None else (orig_host in allowed)
+            if scheme not in {"http", "https"} or not host_ok or orig_port != server_port:
+                raise _RequestError(403, "拒绝跨站请求")
+
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise _RequestError(415, "仅接受 application/json 请求")
+
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return {}
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise _RequestError(400, "无效的 Content-Length") from exc
+        if length < 0:
+            raise _RequestError(400, "无效的 Content-Length")
+        if length > MAX_JSON_BODY_BYTES:
+            raise _RequestError(413, "请求体过大")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         try:
-            return json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return {}
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _RequestError(400, f"无效的 JSON 请求体：{exc}") from exc
+        if not isinstance(data, dict):
+            raise _RequestError(400, "JSON 请求体必须是对象")
+        return data
 
     def _serve_static(self, rel_path: str) -> None:
         target = (WEB_DIR / rel_path).resolve()
@@ -205,6 +306,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = parsed.path
         try:
+            self._check_host()
             if route in ("/", "/index.html"):
                 self._serve_static("index.html")
             elif route.startswith("/static/"):
@@ -238,6 +340,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(self.state.ota.status())
             else:
                 self._send_json({"error": "未找到该接口"}, 404)
+        except _RequestError as exc:
+            self._send_json({"error": exc.message}, exc.status)
         except CLIENT_GONE:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -246,8 +350,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         route = urlparse(self.path).path
-        payload = self._read_json()
         try:
+            self._check_post_security()
+            payload = self._read_json()
             if route == "/api/search":
                 self._handle_search(payload)
             elif route == "/api/download":
@@ -363,6 +468,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_ota_post(route, payload)
             else:
                 self._send_json({"error": "未找到该接口"}, 404)
+        except _RequestError as exc:
+            self._send_json({"error": exc.message}, exc.status)
         except CLIENT_GONE:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -379,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
             "regions": regions_mod.list_regions(),
             "patterns": search_mod.GRANULE_PATTERNS,
             "queue": snapshot,
-            "disk_free_gb": round(disk_free(ROOT), 1),
+            "disk_free_gb": round(disk_free(_existing_disk_root(self.state.downloads.root)), 1),
             "backends": {
                 "earthaccess": _earthaccess_available(),
             },
@@ -408,15 +515,21 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _handle_search(self, payload: dict[str, Any]) -> None:
-        bbox = payload.get("bbox")
-        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-            bbox = [float(v) for v in bbox]
-            if bbox[0] > bbox[2]:
-                bbox[0], bbox[2] = bbox[2], bbox[0]
+        raw_bbox = payload.get("bbox")
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+            try:
+                bbox = [float(v) for v in raw_bbox]
+            except (TypeError, ValueError) as exc:
+                raise _RequestError(400, "空间范围坐标必须是数字") from exc
             if bbox[1] > bbox[3]:
                 bbox[1], bbox[3] = bbox[3], bbox[1]
         else:
             bbox = None
+
+        try:
+            limit_val = int(payload.get("limit") or 200)
+        except (TypeError, ValueError) as exc:
+            raise _RequestError(400, "单周期上限必须是整数") from exc
 
         query = search_mod.SearchQuery(
             collection=str(payload.get("collection") or ""),
@@ -424,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
             start=str(payload.get("start") or ""),
             end=str(payload.get("end") or ""),
             granule_pattern=str(payload.get("granule_pattern") or ""),
-            limit=int(payload.get("limit") or 200),
+            limit=limit_val,
             include_legacy=bool(payload.get("include_legacy")),
             full=bool(payload.get("full")),
             provider=str(payload.get("provider") or "podaac"),
@@ -439,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_download(self, payload: dict[str, Any]) -> None:
         granules = payload.get("granules") or []
-        collection = str(payload.get("collection") or "")
+        raw_collection = str(payload.get("collection") or "")
         force = bool(payload.get("force"))
         backend = str(payload.get("backend") or "earthaccess")
         allowed = ("earthaccess", "aviso") if aviso_mod.is_enabled() else ("earthaccess",)
@@ -447,14 +560,30 @@ class Handler(BaseHTTPRequestHandler):
             msg = "不支持的下载后端" if aviso_mod.is_enabled() else "队列下载仅支持 earthaccess 后端"
             self._send_json({"error": msg}, 400)
             return
-        if not granules:
+        if not isinstance(granules, list) or not granules:
             self._send_json({"error": "没有选中文件"}, 400)
+            return
+        try:
+            collection = sanitize_collection_name(raw_collection)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, 400)
             return
         ids = self.state.downloads.enqueue(granules, collection, backend=backend, force=force)
         # 去重跳过的条数（M29）：同一 url/granule 已在队列或已下完时不再排一遍，
         # 界面据此提示「跳过 N 个」，而不是假装全部加入成功。
         skipped = max(0, len(granules) - len(ids))
-        self._send_json({"ok": True, "ids": ids, "count": len(ids), "skipped": skipped})
+        queued_mb = 0.0
+        for tid in ids:
+            t = self.state.downloads.get_task(tid)
+            if t is not None:
+                queued_mb += float(t.size_mb or 0.0)
+        self._send_json({
+            "ok": True,
+            "ids": ids,
+            "count": len(ids),
+            "skipped": skipped,
+            "queued_mb": round(queued_mb, 2),
+        })
 
     def _handle_aviso_catalog(self, parsed: Any) -> None:
         from urllib.parse import parse_qs
@@ -504,6 +633,8 @@ class Handler(BaseHTTPRequestHandler):
             # 现在显式登录用的是全新会话，成功即意味着 NASA 认了这组口令。
             persist = bool(payload.get("persist"))
             result = auth_mod.login_with_credentials(username, password, persist=persist)
+            if result.ok:
+                self.state.downloads.invalidate_auth()
             self._send_json({"auth": result.to_dict(), "sources": auth_mod.credential_sources()})
         else:
             self._send_json(self.state.auth_status())
@@ -593,6 +724,8 @@ class Handler(BaseHTTPRequestHandler):
                     pause_downloads=bool(payload.get("pause_downloads")),
                 )
                 self._send_json(res, 202)
+            elif route == "/api/ota/ack":
+                self._send_json(self.state.ota.acknowledge_last_result())
             else:
                 self._send_json({"error": "未找到该接口"}, 404)
         except OtaError as exc:
@@ -623,14 +756,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _earthaccess_available() -> bool:
-    try:
-        import earthaccess  # noqa: PLC0415, F401
-    except ImportError:
-        return False
-    return True
-
-
-def _earthaccess_available() -> bool:
     return earthaccess_available()
 
 
@@ -645,7 +770,9 @@ def _port_in_use(host: str, port: int) -> bool:
     注意不能反过来把 ``allow_reuse_address`` 关掉：那会让服务重启撞上
     TIME_WAIT 假报占用。探测 + 保留复用，两个问题各自解决。
     """
-    target = host or "127.0.0.1"
+    target = (host or "").strip()
+    if target in ("", "0.0.0.0", "::", "[::]"):
+        target = "127.0.0.1"
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(0.5)
@@ -673,6 +800,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8730, data_root: str | Pa
     handler = type("BoundHandler", (Handler,), {"state": state})
     httpd = _QuietHTTPServer((host, port), handler)
     httpd.verbose = verbose  # type: ignore[attr-defined]
+    httpd.bind_host = host  # type: ignore[attr-defined]
     httpd.state = state  # type: ignore[attr-defined]
     state.ota.set_runtime_context(host=host, port=port, shutdown_cb=httpd.shutdown)
     return httpd
@@ -686,11 +814,21 @@ def serve(
     verbose: bool = False,
 ) -> None:
     httpd = create_server(host, port, data_root, verbose)
+    data_dir = Path(data_root).expanduser().resolve()
+    lock_path = data_dir / ".server.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_tmp = lock_path.with_suffix(".lock.tmp")
+    lock_tmp.write_text(
+        json.dumps({"pid": os.getpid(), "host": host, "port": port}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    os.replace(lock_tmp, lock_path)
+
     url = f"http://{host}:{port}/"
     # flush=True：stdout 被重定向时是块缓冲的，不 flush 的话
     # 横幅与自检提示要等到缓冲区攒满才出现（用户看不到「缺依赖」的提醒）。
     print(f"SWOT 控制台已启动：{url}", flush=True)
-    print(f"数据目录：{Path(data_root).expanduser().absolute()}", flush=True)
+    print(f"数据目录：{data_dir}", flush=True)
     # 启动自检：缺依赖这类问题别等用户点下载才炸
     for warning in runtime_warnings():
         print(f"⚠ {warning}", flush=True)
@@ -706,3 +844,10 @@ def serve(
         httpd.state.downloads.shutdown()  # type: ignore[attr-defined]
         httpd.shutdown()
         httpd.server_close()
+        try:
+            if lock_path.is_file():
+                lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+                if lock_data.get("pid") == os.getpid():
+                    lock_path.unlink(missing_ok=True)
+        except (OSError, json.JSONDecodeError):
+            lock_path.unlink(missing_ok=True)

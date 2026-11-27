@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-DEFAULT_GITHUB_REPO = ""
+DEFAULT_GITHUB_REPO = "airspacewrz/SWOT-Downloader"
 VALID_SOURCE_MODES = frozenset({"github", "manifest", "disabled"})
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 

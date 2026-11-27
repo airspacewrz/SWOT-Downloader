@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .config import OtaConfig, auth_token, validate_github_repo, validate_url
 
@@ -228,6 +229,27 @@ def parse_manifest_dict(
 HttpFetcher = Callable[[str, dict[str, str], float], bytes]
 
 
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跨主机重定向时剥离 Authorization 与 GitHub API Accept 头。"""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        orig_host = (urlparse(req.full_url).hostname or "").lower()
+        next_host = (urlparse(newurl).hostname or "").lower()
+        if next_host != orig_host:
+            new_req.remove_header("Authorization")
+            if orig_host == "api.github.com":
+                new_req.remove_header("Accept")
+        return new_req
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SafeAuthRedirectHandler())
+
+
 def default_http_get(url: str, headers: dict[str, str], timeout: float = 20.0) -> bytes:
     """使用标准库发起 HTTPS（或本机测试回环 HTTP）GET 请求并自动解压 gzip。"""
     checked_url = validate_url(url)
@@ -238,7 +260,7 @@ def default_http_get(url: str, headers: dict[str, str], timeout: float = 20.0) -
     }
     req = urllib.request.Request(checked_url, headers=req_headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read()
             encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
             if encoding == "gzip":
@@ -310,6 +332,39 @@ def _github_headers() -> dict[str, str]:
     return headers
 
 
+def _github_asset_request(asset: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    """为 GitHub Release 资产构建请求 URL 与请求头（私有仓库优先走 API 资产 URL）。"""
+    token = auth_token()
+    api_url = str(asset.get("url") or "").strip()
+    if token and api_url:
+        return validate_url(api_url), {
+            "Accept": "application/octet-stream",
+            "Authorization": f"Bearer {token}",
+        }
+    dl_url = str(asset.get("browser_download_url") or "").strip()
+    return validate_url(dl_url), _github_headers()
+
+
+def _matching_private_zip_url(assets: list[Any], asset_url: str) -> str:
+    """私有仓库场景下把 Manifest 中的 browser_download_url 映射为带鉴权的 API 资产 URL。"""
+    if not auth_token() or not asset_url:
+        return asset_url
+    target_name = asset_url.split("?")[0].rsplit("/", 1)[-1].lower()
+    if not target_name:
+        return asset_url
+    for item in assets:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip().lower()
+        api_url = str(item.get("url") or "").strip()
+        if name == target_name and api_url:
+            try:
+                return validate_url(api_url)
+            except ValueError:
+                return asset_url
+    return asset_url
+
+
 def _resolve_github_release(
     release: dict[str, Any],
     *,
@@ -353,8 +408,8 @@ def _resolve_github_release(
         None,
     )
     if manifest_asset is not None:
-        m_url = str(manifest_asset.get("browser_download_url") or "").strip()
-        m_data = _fetch_json(m_url, _github_headers(), fetcher, timeout)
+        m_url, m_headers = _github_asset_request(manifest_asset)
+        m_data = _fetch_json(m_url, m_headers, fetcher, timeout)
         if isinstance(m_data, dict):
             if not m_data.get("notes") and release_notes:
                 m_data = {**m_data, "notes": release_notes}
@@ -364,6 +419,10 @@ def _resolve_github_release(
                 m_data = {**m_data, "html_url": html_url}
             if not m_data.get("tag_name"):
                 m_data = {**m_data, "tag_name": tag_name}
+            raw_asset_url = str(m_data.get("asset_url") or m_data.get("url") or "").strip()
+            priv_url = _matching_private_zip_url(assets, raw_asset_url)
+            if priv_url and priv_url != raw_asset_url:
+                m_data = {**m_data, "asset_url": priv_url}
         return parse_manifest_dict(m_data, allow_prerelease=allow_prerelease, source="github")
 
     # 策略 B：回退查找成对的 *.zip + *.sha256 资产（拒绝无校验和资产）
@@ -395,9 +454,9 @@ def _resolve_github_release(
         sha_assets[0],
     )
 
-    zip_url = validate_url(str(zip_asset.get("browser_download_url") or "").strip())
-    sha_url = validate_url(str(sha_asset.get("browser_download_url") or "").strip())
-    sha_text = fetcher(sha_url, _github_headers(), timeout).decode("utf-8", errors="replace")
+    zip_url, _ = _github_asset_request(zip_asset)
+    sha_url, sha_headers = _github_asset_request(sha_asset)
+    sha_text = fetcher(sha_url, sha_headers, timeout).decode("utf-8", errors="replace")
     digest = _parse_sha256_text(sha_text, zip_name)
     if not _SHA256_EXACT_RE.match(digest):
         raise OtaError(
@@ -459,10 +518,24 @@ def fetch_latest_release(
             items = _fetch_json(url, headers, http_get, timeout)
             if not isinstance(items, list):
                 raise OtaError("GitHub Releases 列表响应格式无效", code="invalid_manifest")
-            candidates = [r for r in items if isinstance(r, dict) and not r.get("draft")]
-            if not candidates:
+            valid_candidates: list[tuple[str, dict[str, Any]]] = []
+            for r in items:
+                if not isinstance(r, dict) or r.get("draft"):
+                    continue
+                tag = str(r.get("tag_name") or "").strip()
+                if not tag:
+                    continue
+                try:
+                    sv = parse_semver(tag)
+                except OtaError:
+                    continue
+                valid_candidates.append((sv.normalized, r))
+            if not valid_candidates:
                 raise OtaError(f"仓库 {repo} 尚无可用 Release", code="not_found")
-            release = candidates[0]
+            best_ver, release = valid_candidates[0]
+            for cand_ver, cand_rel in valid_candidates[1:]:
+                if compare_semver(cand_ver, best_ver) > 0:
+                    best_ver, release = cand_ver, cand_rel
         else:
             url = f"{api_base}/repos/{repo}/releases/latest"
             release = _fetch_json(url, headers, http_get, timeout)

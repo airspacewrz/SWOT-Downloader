@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -18,6 +19,11 @@ import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
+
+import scripts.ota_apply_helper as ota_helper
+from swot_tool.ota.installer import create_backup
+from swot_tool.server import create_server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -413,6 +419,210 @@ class OtaMultiProcessE2ETests(unittest.TestCase):
                         pass
                 rel_srv.shutdown()
                 rel_srv.server_close()
+
+
+class OtaHelperEdgeAndServerTests(unittest.TestCase):
+    def test_run_job_auto_rollbacks_when_apply_payload_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_root = root / "app"
+            data_root = root / "data"
+            payload_dir = root / "payload_new"
+            (app_root / "swot_tool").mkdir(parents=True, exist_ok=True)
+            (app_root / "web").mkdir(parents=True, exist_ok=True)
+            (app_root / "swot_tool" / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+            (app_root / "web" / "index.html").write_text("<h1>1.0.0</h1>\n", encoding="utf-8")
+
+            backup = create_backup(
+                app_root,
+                data_root / ".ota" / "backups",
+                current_version="1.0.0",
+                target_version="1.1.0",
+            )
+            (payload_dir / "swot_tool").mkdir(parents=True, exist_ok=True)
+            (payload_dir / "web").mkdir(parents=True, exist_ok=True)
+            (payload_dir / "swot_tool" / "__init__.py").write_text('__version__ = "1.1.0"\n', encoding="utf-8")
+            (payload_dir / "web" / "index.html").write_text("<h1>1.1.0</h1>\n", encoding="utf-8")
+
+            real_apply = ota_helper._apply_payload
+            calls = {"n": 0}
+
+            def apply_side_effect(src: Path, dst: Path) -> None:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("simulated permission error mid-apply")
+                real_apply(src, dst)
+
+            class _DummyProc:
+                pid = 999999
+
+            job = {
+                "action": "apply",
+                "old_pid": 0,
+                "app_root": str(app_root),
+                "data_root": str(data_root),
+                "payload_dir": str(payload_dir),
+                "backup_dir": backup["path"],
+                "target_version": "1.1.0",
+                "previous_version": "1.0.0",
+                "python_exe": sys.executable,
+                "server_cmd": [sys.executable, "-m", "swot_tool"],
+                "host": "127.0.0.1",
+                "port": _free_tcp_port(),
+                "health_timeout_seconds": 1.0,
+                "wait_exit_seconds": 0.05,
+            }
+            with mock.patch.object(ota_helper, "_wait_old_server_down", return_value=(False, False)), mock.patch.object(
+                ota_helper, "_apply_payload", side_effect=apply_side_effect
+            ), mock.patch.object(ota_helper, "_spawn_server", return_value=_DummyProc()), mock.patch.object(
+                ota_helper, "_probe_health", return_value=(True, "ok")
+            ):
+                rc = ota_helper.run_job(job)
+
+            self.assertEqual(rc, 1)
+            self.assertEqual(calls["n"], 2)
+            self.assertIn("1.0.0", (app_root / "swot_tool" / "__init__.py").read_text(encoding="utf-8"))
+            state = json.loads((data_root / ".ota" / "state.json").read_text(encoding="utf-8"))
+            res = state["last_result"]
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["rolled_back"])
+            self.assertTrue(res["rollback_ok"])
+            self.assertFalse(res["acknowledged"])
+            self.assertEqual(res["failed_version"], "1.1.0")
+
+    def test_run_job_aborts_if_port_still_listening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(8)
+            port = int(occupied.getsockname()[1])
+            stop_evt = threading.Event()
+
+            def _accept_loop() -> None:
+                occupied.settimeout(0.1)
+                while not stop_evt.is_set():
+                    try:
+                        conn, _ = occupied.accept()
+                        conn.close()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+
+            acc_thread = threading.Thread(target=_accept_loop, daemon=True)
+            acc_thread.start()
+            try:
+                root = Path(tmp)
+                app_root = root / "app"
+                data_root = root / "data"
+                payload_dir = root / "payload"
+                (app_root / "swot_tool").mkdir(parents=True, exist_ok=True)
+                (app_root / "web").mkdir(parents=True, exist_ok=True)
+                (app_root / "swot_tool" / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+                (app_root / "web" / "index.html").write_text("<h1>1.0.0</h1>\n", encoding="utf-8")
+                (payload_dir / "swot_tool").mkdir(parents=True, exist_ok=True)
+                (payload_dir / "web").mkdir(parents=True, exist_ok=True)
+                (payload_dir / "swot_tool" / "__init__.py").write_text('__version__ = "1.1.0"\n', encoding="utf-8")
+                (payload_dir / "web" / "index.html").write_text("<h1>1.1.0</h1>\n", encoding="utf-8")
+
+                job = {
+                    "action": "apply",
+                    "old_pid": 0,
+                    "app_root": str(app_root),
+                    "data_root": str(data_root),
+                    "payload_dir": str(payload_dir),
+                    "backup_dir": str(root / "backup"),
+                    "target_version": "1.1.0",
+                    "previous_version": "1.0.0",
+                    "python_exe": sys.executable,
+                    "server_cmd": [sys.executable, "-m", "swot_tool"],
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "health_timeout_seconds": 1.0,
+                    "wait_exit_seconds": 0.15,
+                }
+                rc = ota_helper.run_job(job)
+                self.assertEqual(rc, 3)
+                self.assertIn("1.0.0", (app_root / "swot_tool" / "__init__.py").read_text(encoding="utf-8"))
+                state = json.loads((data_root / ".ota" / "state.json").read_text(encoding="utf-8"))
+                self.assertFalse(state["last_result"]["ok"])
+                self.assertFalse(state["last_result"]["rolled_back"])
+            finally:
+                stop_evt.set()
+                occupied.close()
+                acc_thread.join(timeout=2.0)
+
+    def test_server_ota_ack_and_sse_ota_event(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"SWOT_ENABLE_OTA": "1"}):
+            data_root = Path(tmp)
+            ota_dir = data_root / ".ota"
+            ota_dir.mkdir(parents=True, exist_ok=True)
+            (ota_dir / "state.json").write_text(
+                json.dumps({
+                    "last_result": {
+                        "ok": False,
+                        "action": "apply",
+                        "version": "1.0.0",
+                        "failed_version": "1.1.0",
+                        "rolled_back": True,
+                        "rollback_ok": True,
+                        "acknowledged": False,
+                        "error": "模拟回滚提示",
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            srv = create_server("127.0.0.1", 0, data_root=data_root)
+            port = srv.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            sse_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                code, st0 = _http_json(f"{base_url}/api/ota/status")
+                self.assertEqual(code, 200)
+                self.assertEqual(st0["phase"], "rolled_back")
+                self.assertFalse(st0["last_result"]["acknowledged"])
+
+                sse_conn.request("GET", "/api/events")
+                sse_resp = sse_conn.getresponse()
+                self.assertEqual(sse_resp.status, 200)
+                # 读取初始 ": connected\n\n"
+                first_line = sse_resp.readline().decode("utf-8")
+                self.assertTrue(first_line.startswith(": connected"))
+                sse_resp.readline()  # 空行
+
+                code_ack, st_ack = _http_json(f"{base_url}/api/ota/ack", method="POST", body={})
+                self.assertEqual(code_ack, 200)
+                self.assertTrue(st_ack["last_result"]["acknowledged"])
+                self.assertEqual(st_ack["phase"], "idle")
+
+                # /api/ota/config 会通过 EventBus 发送 type == "ota" SSE 事件
+                code_cfg, _ = _http_json(
+                    f"{base_url}/api/ota/config",
+                    method="POST",
+                    body={"source_mode": "github", "github_repo": "airspacewrz/SWOT-Downloader"},
+                )
+                self.assertEqual(code_cfg, 200)
+
+                ota_evt = None
+                for _ in range(10):
+                    line = sse_resp.readline().decode("utf-8").strip()
+                    if line.startswith("data:"):
+                        payload = json.loads(line[5:].strip())
+                        if payload.get("type") == "ota":
+                            ota_evt = payload
+                            break
+                self.assertIsNotNone(ota_evt)
+                self.assertEqual(ota_evt["status"]["config"]["github_repo"], "airspacewrz/SWOT-Downloader")
+            finally:
+                sse_conn.close()
+                srv.state.bus.publish({"type": "noop"})
+                srv.state.downloads.shutdown()
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

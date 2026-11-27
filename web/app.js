@@ -51,6 +51,7 @@ const state = {
   loginTab: "podaac",
   ota: null,
   otaBusy: false,
+  searchSeq: 0,
 };
 
 /* ─────────────────── 覆盖板底图图层 ───────────────────
@@ -394,16 +395,43 @@ function cycleFromDate(d) {
   return { cycle: Math.floor(days / CYCLE_DAYS) + 1, phase: days % CYCLE_DAYS };
 }
 
-/** 时间窗覆盖的周期区间（不需要联网就能算出来）。 */
+/** 时间窗覆盖的周期区间（不需要联网就能算出来，2023-07-12 之前不生成负周期）。 */
 function cycleWindow(startISO, endISO) {
   if (!startISO || !endISO) return null;
   const s = new Date(startISO + "T00:00:00");
   const e = new Date(endISO + "T00:00:00");
   if (isNaN(s) || isNaN(e) || e < s) return null;
   const day = (d) => Math.floor((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - CYCLE_EPOCH_MS) / 86400000);
-  const first = Math.floor(day(s) / CYCLE_DAYS) + 1;
-  const last = Math.floor(day(e) / CYCLE_DAYS) + 1;
+  const endDays = day(e);
+  if (endDays < 0) return null;
+  const startDays = Math.max(0, day(s));
+  const first = Math.floor(startDays / CYCLE_DAYS) + 1;
+  const last = Math.floor(endDays / CYCLE_DAYS) + 1;
   return { first, last, count: Math.max(1, last - first + 1) };
+}
+
+function fmtLon(v) {
+  return `${Math.abs(v).toFixed(2)}°${v < 0 ? "W" : "E"}`;
+}
+
+function fmtLat(v) {
+  return `${Math.abs(v).toFixed(2)}°${v < 0 ? "S" : "N"}`;
+}
+
+function fmtLonSpan(w, e) {
+  const wDir = w < 0 ? "W" : "E";
+  const eDir = e < 0 ? "W" : "E";
+  return wDir === eDir
+    ? `${Math.abs(w).toFixed(2)}–${Math.abs(e).toFixed(2)}°${eDir}`
+    : `${fmtLon(w)}–${fmtLon(e)}`;
+}
+
+function fmtLatSpan(s, n) {
+  const sDir = s < 0 ? "S" : "N";
+  const nDir = n < 0 ? "S" : "N";
+  return sDir === nDir
+    ? `${Math.abs(s).toFixed(2)}–${Math.abs(n).toFixed(2)}°${nDir}`
+    : `${fmtLat(s)}–${fmtLat(n)}`;
 }
 
 /** 体积拆成数字与单位：数值与单位贴合，不再出现「59.53  GB」这种双空格。 */
@@ -1085,11 +1113,22 @@ function buildPattern() {
   if (!cycle && !pass) return preset;
 
   const pad = (v) => v.length === 1 ? `00${v}` : v.length === 2 ? `0${v}` : v;
-  let pattern = preset || "*";
-  if (cycle) pattern += `_${pad(cycle)}`;
-  if (pass) pattern += `_${pad(pass)}`;
-  pattern += "_*";
-  return pattern;
+  const cycStr = cycle ? pad(cycle) : "";
+  const passStr = pass ? pad(pass) : "";
+  const isPrefixPreset = /^\*(?:Reach|Node)\*$/i.test(preset);
+  let prefix = "*";
+  let suffix = "_*";
+  if (preset) {
+    if (isPrefixPreset) {
+      prefix = preset.replace(/\*+$/, "");
+    } else {
+      suffix = preset.replace(/^\*+/, "");
+      if (!suffix.startsWith("_")) suffix = `_${suffix}`;
+    }
+  }
+  if (cycStr && passStr) return `${prefix}_${cycStr}_${passStr}${suffix}`;
+  if (cycStr) return isPrefixPreset || !preset ? `${prefix}_${cycStr}${suffix}` : `${prefix}_${cycStr}_*${suffix}`;
+  return `${prefix}_???_${passStr}${suffix}`;
 }
 
 function readQuery() {
@@ -1100,7 +1139,7 @@ function readQuery() {
   const w = num("#bboxW"), s = num("#bboxS"), e = num("#bboxE"), n = num("#bboxN");
   let bbox = null;
   if (w !== null && s !== null && e !== null && n !== null) {
-    bbox = [Math.min(w, e), Math.min(s, n), Math.max(w, e), Math.max(s, n)];
+    bbox = [w, Math.min(s, n), e, Math.max(s, n)];
   }
   const q = {
     collection: $("#collectionSelect").value,
@@ -1137,9 +1176,10 @@ function renderBboxReadout() {
   el.classList.remove("is-muted");
   const [w, s, e, n] = q.bbox;
   const latC = (s + n) / 2;
-  const kmLon = (e - w) * 111.32 * Math.cos(latC * Math.PI / 180);
+  const lonSpan = e >= w ? (e - w) : (360 - (w - e));
+  const kmLon = lonSpan * 111.32 * Math.cos(latC * Math.PI / 180);
   const kmLat = (n - s) * 110.57;
-  deg.textContent = `${w.toFixed(2)}°–${e.toFixed(2)}°E · ${s.toFixed(2)}°–${n.toFixed(2)}°N`;
+  deg.textContent = `${fmtLon(w)}–${fmtLon(e)} · ${fmtLat(s)}–${fmtLat(n)}`;
   km.textContent = `约 ${Math.round(kmLon)} × ${Math.round(kmLat)} km`;
 }
 
@@ -1183,13 +1223,16 @@ async function runSearch() {
   const query = readQuery();
   if (!query.collection) { toast("请先选择数据集", "is-error"); return; }
 
+  const reqProvider = state.provider;
+  const reqSeq = ++state.searchSeq;
+
   btn.disabled = true;
   const label = btn.querySelector("span");
   label.textContent = "检索中…";
   // 检索要按 21 天周期分窗分别查询，先把窗口数告诉用户，
   // 免得一个几十秒的等待看起来像卡住了
   const win = cycleWindow(query.start, query.end);
-  if (state.provider === "aviso") {
+  if (reqProvider === "aviso") {
     $("#resultsEmptyText").textContent = "正在向 AVISO+ TDS 查询目录…";
   } else {
     $("#resultsEmptyText").textContent = win
@@ -1206,15 +1249,17 @@ async function runSearch() {
 
   try {
     const res = await api("/api/search", { method: "POST", body: query });
-    state.results = res;
-    state.selected.clear();
-    state.cellFilter = null;
-    state.resultsCap = 600;
-    state.resultsByProvider[state.provider] = {
+    if (reqSeq !== state.searchSeq) return;
+    state.resultsByProvider[reqProvider] = {
       results: res,
       selected: new Set(),
       cellFilter: null,
     };
+    if (state.provider !== reqProvider) return;
+    state.results = res;
+    state.selected.clear();
+    state.cellFilter = null;
+    state.resultsCap = 600;
     renderResults();
     renderMatrix();
     renderPlate();
@@ -1233,6 +1278,7 @@ async function runSearch() {
       toast(`命中 ${fmtNum(res.total_matched)} 个文件${trunc}${legacyNote}`, "is-ok");
     }
   } catch (e) {
+    if (reqSeq !== state.searchSeq || state.provider !== reqProvider) return;
     /* 检索失败必须把上一次的命中**清干净**。
        早前这里只弹一个 toast，state.results 原样留着——结果表、命中卡片、
        覆盖板照旧显示旧数据，看起来就像新条件也命中了那么多条。
@@ -1251,8 +1297,10 @@ async function runSearch() {
     $("#resultsEmptyText").textContent = `检索失败：${e.message}`;
   } finally {
     clearInterval(tick);
-    btn.disabled = false;
-    label.textContent = "执行检索";
+    if (reqSeq === state.searchSeq) {
+      btn.disabled = false;
+      label.textContent = "执行检索";
+    }
   }
 }
 
@@ -1293,8 +1341,8 @@ function renderQueryCard() {
     if (q.bbox) {
       const [w, s, e, n] = q.bbox;
       bboxEl.innerHTML =
-        `<span>${w.toFixed(2)}–${e.toFixed(2)}°E</span>` +
-        `<span class="sub">${s.toFixed(2)}–${n.toFixed(2)}°N</span>`;
+        `<span>${fmtLonSpan(w, e)}</span>` +
+        `<span class="sub">${fmtLatSpan(s, n)}</span>`;
     } else {
       bboxEl.textContent = "未设定 · 全球检索";
     }
@@ -2193,7 +2241,7 @@ function plateCamFromBbox(bbox) {
   const ASPECT = H / W;
   let [w, s, e, n] = bbox;
   // 跨反子午线的范围没有紧凑视口可言，直接给全球视图
-  if (e - w > 180) return plateCamWorld();
+  if (w > e || (e - w) > 180) return plateCamWorld();
 
   const lonC = (w + e) / 2;
   const latC = (s + n) / 2;
@@ -2579,9 +2627,15 @@ function wirePlateInteract() {
       const uy1 = Math.max(dr.y0, dr.y1);
       const ll = plateUserToLonLat(d0.view, d0.W, d0.H, ux0, uy0);
       const ur = plateUserToLonLat(d0.view, d0.W, d0.H, ux1, uy1);
-      const nb = [ll.lon, ll.lat, ur.lon, ur.lat];
+      const nb = [
+        Math.min(ll.lon, ur.lon),
+        Math.min(ll.lat, ur.lat),
+        Math.max(ll.lon, ur.lon),
+        Math.max(ll.lat, ur.lat),
+      ];
       setBboxInputs(nb);
       renderBboxReadout();
+      syncRegionSelection();
       state.plateCam = { ...d0.view };   // 视口留在用户画的地方
       renderQueryCard();
       // 画完自动退回平移模式：下一次拖拽多半是想看图，不是想再画一次。
@@ -2606,6 +2660,7 @@ function wirePlateInteract() {
 
     setBboxInputs(box);
     renderBboxReadout();
+    syncRegionSelection();
     renderPlate();        // 视口已冻结：框留在用户放开的地方
     renderQueryCard();
   };
@@ -2996,22 +3051,27 @@ function renderPlate() {
     const pass = g.pass || g.orbit;
     const tile = fpTileOf(g);
     const [w, s, e, n] = g.bbox;
-    const x = px(w), y = py(n);
+    const y = py(n);
     // 瓦片足迹必须是真实几何。早前用 Math.max(2, …) 兜底，
     // 全球视图里 1° 只有 2.2 个用户单位，被撑到 2 之后反投影回去能差 0.44°——
     // 框比它该在的位置偏了一整格。细瓦片看不见由描边负责，
     // 几何不能为了好看而改。
-    const tw = px(e) - x;
     const th = py(s) - y;
     // 当前结果表里有没有这个框里的文件：有才可点（点了要选得出东西）
     const focusable = scope.has(key);
     const cyc = rec.cycles.sort((a, b) => a - b).join(",");
     const tip = `pass ${pass} · 瓦片 ${tile || "—"} · ${rec.count} 个文件 · 周期 ${cyc || "—"}\n${g.title || ""}`;
-    tiles.push(
-      `<rect class="tile${focusable ? " is-focusable" : ""}" x="${x.toFixed(3)}" y="${y.toFixed(3)}" width="${tw.toFixed(3)}" height="${th.toFixed(3)}" ` +
-      `data-orbit="${pass}" data-tile="${tile}" data-count="${rec.count}" data-cycles="${cyc}" ` +
-      `data-focusable="${focusable ? "1" : "0"}"><title>${escapeHtml(tip)}</title></rect>`
-    );
+    const segs = w > e ? [[w, 180], [-180, e]] : [[w, e]];
+    for (const [sw, se] of segs) {
+      const x = px(sw);
+      const tw = px(se) - x;
+      if (tw <= 0) continue;
+      tiles.push(
+        `<rect class="tile${focusable ? " is-focusable" : ""}" x="${x.toFixed(3)}" y="${y.toFixed(3)}" width="${tw.toFixed(3)}" height="${th.toFixed(3)}" ` +
+        `data-orbit="${pass}" data-tile="${tile}" data-count="${rec.count}" data-cycles="${cyc}" ` +
+        `data-focusable="${focusable ? "1" : "0"}"><title>${escapeHtml(tip)}</title></rect>`
+      );
+    }
   }
   // 空间框画在瓦片**下面**。
   //
@@ -3019,13 +3079,19 @@ function renderPlate() {
   // 落在瓦片上的那一下被框接走，框开始拖动范围：
   // 「点数据框没反应」就是这么来的（早前框在上、瓦片在下）。
   // 框挪到下面，瓦片才点得到；框本身照样能拖（框内空白处仍然是框）。
-  if (qb && (qb[2] - qb[0]) < 350) {
+  const qbSpan = qb ? (qb[0] > qb[2] ? 360 - qb[0] + qb[2] : qb[2] - qb[0]) : 0;
+  if (qb && qbSpan < 350) {
     const [bw, bs, be, bn] = qb;
-    const bx = px(bw), by = py(bn);
-    const btw = Math.max(1, px(be) - bx), bth = Math.max(1, py(bs) - by);
-    parts.push(
-      `<rect class="bbox" x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${btw.toFixed(1)}" height="${bth.toFixed(1)}"/>`
-    );
+    const by = py(bn);
+    const bth = Math.max(1, py(bs) - by);
+    const segs = bw > be ? [[bw, 180], [-180, be]] : [[bw, be]];
+    for (const [sw, se] of segs) {
+      const bx = px(sw);
+      const btw = Math.max(1, px(se) - bx);
+      parts.push(
+        `<rect class="bbox" x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${btw.toFixed(1)}" height="${bth.toFixed(1)}"/>`
+      );
+    }
   }
 
   parts.push(`<g class="tiles">${tiles.join("")}</g>`);
@@ -3125,14 +3191,20 @@ function renderPlate() {
 
   // 空间框：全球范围时框线与面板边缘重合，画出来只是一条多余的边，直接省略
   const q = readQuery();
-  if (q.bbox && (q.bbox[2] - q.bbox[0]) < 350) {
+  const qSpan = q.bbox ? (q.bbox[0] > q.bbox[2] ? 360 - q.bbox[0] + q.bbox[2] : q.bbox[2] - q.bbox[0]) : 0;
+  if (q.bbox && qSpan < 350) {
     const [w, s, e, n] = q.bbox;
-    const x = px(w), y = py(n);
-    const tw = Math.max(1, px(e) - x), th = Math.max(1, py(s) - y);
+    const y = py(n);
+    const th = Math.max(1, py(s) - y);
     // 手柄留在最上层：它就那么一小块，必须永远抓得到
-    parts.push(
-      `<rect class="bbox-handle" x="${(x + tw / 2 - 2.5).toFixed(1)}" y="${(y + th / 2 - 2.5).toFixed(1)}" width="5" height="5" rx="1"/>`
-    );
+    const segs = w > e ? [[w, 180], [-180, e]] : [[w, e]];
+    for (const [sw, se] of segs) {
+      const x = px(sw);
+      const tw = Math.max(1, px(se) - x);
+      parts.push(
+        `<rect class="bbox-handle" x="${(x + tw / 2 - 2.5).toFixed(1)}" y="${(y + th / 2 - 2.5).toFixed(1)}" width="5" height="5" rx="1"/>`
+      );
+    }
   }
 
   svg.innerHTML = parts.join("");
@@ -3302,7 +3374,7 @@ function renderPlate() {
   const lonC = (lonMin + lonMax) / 2;
   const center = $("#plateCenter");
   if (center) {
-    center.textContent = `${lonC.toFixed(2)}°E · ${latC.toFixed(2)}°N`;
+    center.textContent = `${fmtLon(lonC)} · ${fmtLat(latC)}`;
   }
   const proj = $("#plateProj");
   if (proj) {
@@ -3715,10 +3787,11 @@ async function enqueueSelected() {
        界面必须说清楚「跳过了几个」——写成「已加入 N 个」而实际是 0 个，
        用户会以为点了没反应。 */
     const skipped = r.skipped || 0;
+    const queuedMb = typeof r.queued_mb === "number" ? r.queued_mb : total;
     if (!r.count) {
       toast(`这些文件已在队列或已下载，无需重复加入${skipped ? `（跳过 ${skipped} 个）` : ""}`, "is-ok");
     } else {
-      toast(`已加入队列：${r.count} 个文件 · 约 ${fmtSize(total)}${skipped ? ` · 跳过 ${skipped} 个已存在` : ""}`, "is-ok");
+      toast(`已加入队列：${r.count} 个文件 · 约 ${fmtSize(queuedMb)}${skipped ? ` · 跳过 ${skipped} 个已存在` : ""}`, "is-ok");
     }
     openDrawer();
     refreshQueue();
@@ -4900,24 +4973,31 @@ function renderOtaUI() {
   }
 
   const alertEl = $("#otaAlert");
+  const alertMsgEl = $("#otaAlertMsg");
+  const ackBtnEl = $("#otaAckBtn");
   if (alertEl) {
     const errMsg = st.last_error || st.compat_error || "";
-    if (rolledBack && st.last_result?.error) {
+    const hasUnackedResult = Boolean(st.last_result && !st.last_result.acknowledged);
+    let showAck = false;
+    if (rolledBack && st.last_result?.error && hasUnackedResult) {
       alertEl.hidden = false;
       alertEl.classList.remove("is-error");
-      alertEl.textContent = st.last_result.error;
+      if (alertMsgEl) alertMsgEl.textContent = st.last_result.error;
+      showAck = true;
     } else if (errMsg) {
       alertEl.hidden = false;
       alertEl.classList.add("is-error");
-      alertEl.textContent = errMsg;
-    } else if (st.last_result?.ok && st.last_result?.version === st.version) {
+      if (alertMsgEl) alertMsgEl.textContent = errMsg;
+    } else if (st.last_result?.ok && st.last_result?.version === st.version && hasUnackedResult) {
       alertEl.hidden = false;
       alertEl.classList.remove("is-error");
-      alertEl.textContent = `上次${st.last_result.action === "rollback" ? "回滚" : "更新"}已生效（v${st.version}）。`;
+      if (alertMsgEl) alertMsgEl.textContent = `上次${st.last_result.action === "rollback" ? "回滚" : "更新"}已生效（v${st.version}）。`;
+      showAck = true;
     } else {
       alertEl.hidden = true;
-      alertEl.textContent = "";
+      if (alertMsgEl) alertMsgEl.textContent = "";
     }
+    if (ackBtnEl) ackBtnEl.hidden = !showAck;
   }
 
   const relBox = $("#otaReleaseBox");
@@ -5017,12 +5097,20 @@ async function saveOtaConfig() {
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    toast(res.data?.error || "保存更新源配置失败", "error");
+    toast(res.data?.error || "保存更新源配置失败", "is-error");
     return;
   }
   state.ota = res.data;
   renderOtaUI();
-  toast("OTA 更新源设置已保存", "ok");
+  toast("OTA 更新源设置已保存", "is-ok");
+}
+
+async function acknowledgeOtaResult() {
+  const res = await otaFetchJson("/api/ota/ack", { method: "POST", body: "{}" });
+  if (res.ok && res.data) {
+    state.ota = res.data;
+    renderOtaUI();
+  }
 }
 
 async function checkOtaUpdates() {
@@ -5031,16 +5119,16 @@ async function checkOtaUpdates() {
   try {
     const res = await otaFetchJson("/api/ota/check", { method: "POST", body: "{}" });
     if (!res.ok) {
-      toast(res.data?.error || "检查更新失败", "error");
+      toast(res.data?.error || "检查更新失败", "is-error");
       await loadOtaStatus();
       return;
     }
     state.ota = res.data;
     renderOtaUI();
     if (res.data?.update_available) {
-      toast(`发现新版本 v${res.data.latest_release?.version}`, "ok");
+      toast(`发现新版本 v${res.data.latest_release?.version}`, "is-ok");
     } else {
-      toast("当前已是最新版本", "ok");
+      toast("当前已是最新版本", "is-ok");
     }
   } finally {
     state.otaBusy = false;
@@ -5057,40 +5145,51 @@ async function prepareOtaUpdate() {
       body: JSON.stringify({ async: true }),
     });
     if (!res.ok) {
-      toast(res.data?.error || "启动下载失败", "error");
+      toast(res.data?.error || "启动下载失败", "is-error");
       return;
     }
     state.ota = res.data;
     renderOtaUI();
-    toast("已开始下载并校验更新包…", "ok");
+    toast("已开始下载并校验更新包…", "is-ok");
   } finally {
     state.otaBusy = false;
     renderOtaUI();
   }
 }
 
-async function waitForOtaRestart(expectedVersion, actionLabel) {
-  toast(`${actionLabel}，正在重启服务至 v${expectedVersion}…`, "ok");
+async function waitForOtaRestart(expectedVersion, actionLabel, prevFinishedAt = "") {
+  toast(`${actionLabel}，正在重启服务至 v${expectedVersion}…`, "is-ok");
   const deadline = Date.now() + 35000;
+  let sawDisconnect = false;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 900));
     try {
       const res = await otaFetchJson("/api/ota/status");
-      if (res.ok && res.data) {
+      if (!res.ok || !res.data) {
+        sawDisconnect = true;
+        continue;
+      }
+      const curFinished = res.data.last_result?.finished_at || "";
+      const restarted =
+        res.data.phase !== "restarting" &&
+        (sawDisconnect || (curFinished && curFinished !== prevFinishedAt));
+      if (restarted) {
         state.ota = res.data;
         renderOtaUI();
-        toast(`服务已恢复（当前版本 v${res.data.version}），即将刷新界面…`, "ok");
+        toast(`服务已恢复（当前版本 v${res.data.version}），即将刷新界面…`, "is-ok");
         setTimeout(() => window.location.reload(), 650);
         return;
       }
     } catch (e) {
-      /* 服务重启期间连接中断属正常现象，继续轮询 */
+      /* 服务重启期间连接中断属正常现象，标记已断开并继续轮询 */
+      sawDisconnect = true;
     }
   }
-  toast("服务重启超时，请检查本地终端输出或手动刷新页面", "error");
+  toast("服务重启超时，请检查本地终端输出或手动刷新页面", "is-error");
 }
 
 async function postRestartAction(endpoint, basePayload, expectedVersion, actionLabel) {
+  const prevFinishedAt = state.ota?.last_result?.finished_at || "";
   let payload = { ...basePayload, pause_downloads: false };
   let res = await otaFetchJson(endpoint, { method: "POST", body: JSON.stringify(payload) });
   if (res.status === 409 && res.data?.code === "downloads_active") {
@@ -5102,11 +5201,11 @@ async function postRestartAction(endpoint, basePayload, expectedVersion, actionL
     res = await otaFetchJson(endpoint, { method: "POST", body: JSON.stringify(payload) });
   }
   if (!res.ok) {
-    toast(res.data?.error || `${actionLabel}失败`, "error");
+    toast(res.data?.error || `${actionLabel}失败`, "is-error");
     await loadOtaStatus();
     return;
   }
-  await waitForOtaRestart(res.data?.target_version || expectedVersion, actionLabel);
+  await waitForOtaRestart(res.data?.target_version || expectedVersion, actionLabel, prevFinishedAt);
 }
 
 async function applyOtaUpdate() {
@@ -5143,6 +5242,7 @@ function wireOtaEvents() {
   });
   $("#otaSourceMode")?.addEventListener("change", syncOtaSourceRows);
   $("#otaSaveCfgBtn")?.addEventListener("click", saveOtaConfig);
+  $("#otaAckBtn")?.addEventListener("click", acknowledgeOtaResult);
   $("#otaCheckBtn")?.addEventListener("click", checkOtaUpdates);
   $("#otaPrepareBtn")?.addEventListener("click", prepareOtaUpdate);
   $("#otaApplyBtn")?.addEventListener("click", applyOtaUpdate);

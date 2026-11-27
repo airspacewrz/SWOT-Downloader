@@ -11,6 +11,7 @@ import ctypes
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -31,7 +32,7 @@ PROTECTED_ROOT_NAMES = frozenset({
 })
 PROTECTED_PREFIXES = (".venv",)
 MANAGED_DIRS = ("swot_tool", "web", "scripts")
-MANAGED_ROOT_FILES = ("run.py", "requirements.txt", "README.md", "LICENSE")
+MANAGED_ROOT_FILES = ("run.py", "requirements.txt", "README.md", "LICENSE", "test_environment.py")
 
 
 def _log(log_path: Path, message: str) -> None:
@@ -100,19 +101,44 @@ def _port_open(host: str, port: int) -> bool:
         return False
 
 
-def _wait_old_server_down(pid: int, host: str, port: int, timeout: float, log_path: Path) -> None:
+def _terminate_pid(pid: int) -> None:
+    if pid <= 0:
+        return
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_TERMINATE = 0x0001
+        SYNCHRONIZE = 0x00100000
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, int(pid))
+        if handle:
+            try:
+                kernel32.TerminateProcess(handle, 1)
+            finally:
+                kernel32.CloseHandle(handle)
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def _wait_old_server_down(
+    pid: int, host: str, port: int, timeout: float, log_path: Path
+) -> tuple[bool, bool]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         alive = _is_pid_alive(pid)
         listening = _port_open(host, port)
         if not alive and not listening:
             _log(log_path, f"old process pid={pid} exited and port {port} released")
-            return
+            return False, False
         time.sleep(0.2)
+    alive = _is_pid_alive(pid)
+    listening = _port_open(host, port)
     _log(
         log_path,
-        f"timeout waiting old pid={pid} or port {port} (alive={_is_pid_alive(pid)}, port_open={_port_open(host, port)})",
+        f"timeout waiting old pid={pid} or port {port} (alive={alive}, port_open={listening})",
     )
+    return alive, listening
 
 
 def _ignore_pycache(_dir: str, names: list[str]) -> set[str]:
@@ -125,36 +151,80 @@ def _apply_payload(payload_dir: Path, app_root: Path) -> None:
     if not (payload_dir / "web" / "index.html").is_file():
         raise RuntimeError(f"invalid payload missing web/index.html: {payload_dir}")
 
-    for dir_name in MANAGED_DIRS:
-        src = payload_dir / dir_name
-        dst = app_root / dir_name
-        if src.is_dir():
-            if dst.exists():
-                _retry_fs(lambda d=dst: shutil.rmtree(d))
-            shutil.copytree(src, dst, ignore=_ignore_pycache)
-
-    src_regions = payload_dir / "regions"
-    dst_regions = app_root / "regions"
-    if src_regions.is_dir():
-        dst_regions.mkdir(parents=True, exist_ok=True)
-        for item in src_regions.iterdir():
-            if item.name == "uploads":
+    staged: list[tuple[Path, Path, Path]] = []
+    try:
+        for dir_name in MANAGED_DIRS:
+            src = payload_dir / dir_name
+            dst = app_root / dir_name
+            if not src.is_dir():
                 continue
-            target = dst_regions / item.name
-            if item.is_dir():
-                if target.exists():
-                    _retry_fs(lambda t=target: shutil.rmtree(t))
-                shutil.copytree(item, target, ignore=_ignore_pycache)
-            elif item.is_file():
-                _retry_fs(lambda s=item, t=target: shutil.copy2(s, t))
+            stage_new = app_root / f".{dir_name}.ota_new"
+            stage_old = app_root / f".{dir_name}.ota_old"
+            if stage_new.exists():
+                _retry_fs(lambda p=stage_new: shutil.rmtree(p))
+            if stage_old.exists():
+                _retry_fs(lambda p=stage_old: shutil.rmtree(p))
+            shutil.copytree(src, stage_new, ignore=_ignore_pycache)
+            staged.append((dst, stage_new, stage_old))
+    except Exception:
+        for _, stage_new, _ in staged:
+            if stage_new.exists():
+                shutil.rmtree(stage_new, ignore_errors=True)
+        raise
 
-    for file_name in MANAGED_ROOT_FILES:
-        if file_name in PROTECTED_ROOT_NAMES or any(file_name.startswith(p) for p in PROTECTED_PREFIXES):
-            continue
-        src_file = payload_dir / file_name
-        dst_file = app_root / file_name
-        if src_file.is_file():
-            _retry_fs(lambda s=src_file, d=dst_file: shutil.copy2(s, d))
+    swapped: list[tuple[Path, Path, bool]] = []
+    try:
+        for dst, stage_new, stage_old in staged:
+            had_old = dst.exists()
+            if had_old:
+                _retry_fs(lambda p=dst, o=stage_old: os.replace(p, o))
+            _retry_fs(lambda n=stage_new, p=dst: os.replace(n, p))
+            swapped.append((dst, stage_old, had_old))
+
+        src_regions = payload_dir / "regions"
+        dst_regions = app_root / "regions"
+        if src_regions.is_dir():
+            dst_regions.mkdir(parents=True, exist_ok=True)
+            for item in src_regions.iterdir():
+                if item.name == "uploads":
+                    continue
+                target = dst_regions / item.name
+                if item.is_dir():
+                    if target.exists():
+                        _retry_fs(lambda t=target: shutil.rmtree(t))
+                    shutil.copytree(item, target, ignore=_ignore_pycache)
+                elif item.is_file():
+                    _retry_fs(lambda s=item, t=target: shutil.copy2(s, t))
+
+        for file_name in MANAGED_ROOT_FILES:
+            if file_name in PROTECTED_ROOT_NAMES or any(file_name.startswith(p) for p in PROTECTED_PREFIXES):
+                continue
+            src_file = payload_dir / file_name
+            dst_file = app_root / file_name
+            if src_file.is_file():
+                tmp_file = app_root / f".{file_name}.ota_tmp"
+                _retry_fs(lambda s=src_file, t=tmp_file: shutil.copy2(s, t))
+                _retry_fs(lambda t=tmp_file, d=dst_file: os.replace(t, d))
+    except Exception:
+        for dst, stage_old, had_old in reversed(swapped):
+            if dst.exists():
+                try:
+                    _retry_fs(lambda p=dst: shutil.rmtree(p))
+                except OSError:
+                    pass
+            if had_old and stage_old.exists():
+                try:
+                    _retry_fs(lambda o=stage_old, p=dst: os.replace(o, p))
+                except OSError:
+                    pass
+        for _, stage_new, _ in staged:
+            if stage_new.exists():
+                shutil.rmtree(stage_new, ignore_errors=True)
+        raise
+
+    for _, stage_old, _ in staged:
+        if stage_old.exists():
+            shutil.rmtree(stage_old, ignore_errors=True)
 
 
 def _write_state(data_root: Path, state_obj: dict[str, Any]) -> None:
@@ -255,10 +325,79 @@ def run_job(job: dict[str, Any]) -> int:
     wait_exit = float(job.get("wait_exit_seconds") or 20.0)
 
     _log(log_path, f"start job action={action} target={target_version} prev={previous_version} old_pid={old_pid}")
-    _wait_old_server_down(old_pid, host, port, wait_exit, log_path)
+    alive, listening = _wait_old_server_down(old_pid, host, port, wait_exit, log_path)
+    if alive:
+        _log(log_path, f"old process pid={old_pid} still alive after wait; terminating")
+        _terminate_pid(old_pid)
+        alive, listening = _wait_old_server_down(old_pid, host, port, 3.0, log_path)
+    if listening:
+        msg = f"端口 {port} 仍被旧进程占用，已中止覆盖以避免文件损坏"
+        _log(log_path, msg)
+        _write_state(
+            data_root,
+            {
+                "last_result": {
+                    "ok": False,
+                    "action": action,
+                    "version": previous_version,
+                    "failed_version": target_version,
+                    "rolled_back": False,
+                    "acknowledged": False,
+                    "error": msg,
+                    "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            },
+        )
+        return 3
 
-    _apply_payload(payload_dir, app_root)
-    _log(log_path, f"applied payload from {payload_dir} to {app_root}")
+    try:
+        _apply_payload(payload_dir, app_root)
+        _log(log_path, f"applied payload from {payload_dir} to {app_root}")
+    except Exception as exc:
+        reason = f"覆盖程序文件失败: {exc}"
+        _log(log_path, reason)
+        if action == "apply" and (backup_dir / "payload").is_dir():
+            _log(log_path, f"initiating automatic rollback after apply error from {backup_dir}")
+            try:
+                _apply_payload(backup_dir / "payload", app_root)
+                rb_proc = _spawn_server(server_cmd, app_root, log_path)
+                rb_ok, rb_reason = _probe_health(rb_proc, host, port, previous_version, health_timeout)
+                _log(log_path, f"rollback health check ok={rb_ok} reason={rb_reason}")
+            except Exception as rb_exc:
+                rb_ok = False
+                _log(log_path, f"rollback after apply error also failed: {rb_exc}")
+            _write_state(
+                data_root,
+                {
+                    "last_result": {
+                        "ok": False,
+                        "action": "apply",
+                        "version": previous_version,
+                        "failed_version": target_version,
+                        "rolled_back": True,
+                        "rollback_ok": rb_ok,
+                        "acknowledged": False,
+                        "error": f"安装新版本 v{target_version} 失败（{reason}），已自动回滚至 v{previous_version}",
+                        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+                },
+            )
+            return 1
+        _write_state(
+            data_root,
+            {
+                "last_result": {
+                    "ok": False,
+                    "action": action,
+                    "version": target_version,
+                    "rolled_back": False,
+                    "acknowledged": False,
+                    "error": reason,
+                    "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            },
+        )
+        return 2
 
     proc = _spawn_server(server_cmd, app_root, log_path)
     _log(log_path, f"spawned server pid={proc.pid}, probing health on {host}:{port}")

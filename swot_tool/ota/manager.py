@@ -92,6 +92,11 @@ class OtaManager:
     def state_file(self) -> Path:
         return self.work_dir / "state.json"
 
+    @property
+    def staged_payload(self) -> Path | None:
+        with self._lock:
+            return self._staged_payload
+
     def set_downloads(self, downloads: Any) -> None:
         self._downloads = downloads
 
@@ -280,14 +285,23 @@ class OtaManager:
             self._emit_status()
             raise
 
-        cfg.last_check_at = time.time()
-        save_config(self.data_root, cfg)
-
-        cur_ver = current_version()
-        newer = is_newer_version(rel.version, cur_ver)
-        compat, compat_msg = check_min_python(rel.min_python)
-
         with self._lock:
+            latest_cfg = load_config(self.data_root)
+            same_source = (
+                latest_cfg.source_mode == cfg.source_mode
+                and latest_cfg.github_repo == cfg.github_repo
+                and latest_cfg.manifest_url == cfg.manifest_url
+                and latest_cfg.allow_prerelease == cfg.allow_prerelease
+            )
+            if not same_source:
+                return self.status()
+            latest_cfg.last_check_at = time.time()
+            save_config(self.data_root, latest_cfg)
+
+            cur_ver = current_version()
+            newer = is_newer_version(rel.version, cur_ver)
+            compat, compat_msg = check_min_python(rel.min_python)
+
             self._latest_release = rel
             self._compatible = compat
             self._compat_error = compat_msg
@@ -299,6 +313,30 @@ class OtaManager:
                     self._last_error = compat_msg
             else:
                 self._phase = "up_to_date"
+        self._emit_status()
+        return self.status()
+
+    def acknowledge_last_result(self) -> dict[str, Any]:
+        """确认上次升级/回滚结果，清除横幅告警与 rolled_back 提示态。"""
+        with self._lock:
+            self._load_persisted_result()
+            if isinstance(self._last_result, dict):
+                updated = {**self._last_result, "acknowledged": True}
+                self._last_result = updated
+                self.work_dir.mkdir(parents=True, exist_ok=True)
+                tmp = self.state_file.with_suffix(".json.tmp")
+                tmp.write_text(
+                    json.dumps({"last_result": updated}, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(tmp, self.state_file)
+                try:
+                    self._state_mtime_ns = self.state_file.stat().st_mtime_ns
+                except OSError:
+                    pass
+            if self._phase == "rolled_back":
+                self._phase = "idle"
+                self._last_error = ""
         self._emit_status()
         return self.status()
 

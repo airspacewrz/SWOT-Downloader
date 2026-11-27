@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ ENV_PASS = "EARTHDATA_PASSWORD"
 ENV_TOKEN = "EARTHDATA_TOKEN"
 
 NETRC_HOST = "urs.earthdata.nasa.gov"
+
+_ENV_AUTH_LOCK = threading.Lock()
 
 
 @dataclass
@@ -134,22 +137,12 @@ def _classify_error(exc: BaseException) -> tuple[str, str]:
     return KIND_UNKNOWN, f"登录失败：{name}: {text}"
 
 
-def _cached_session(earthaccess: Any) -> Any | None:
-    """进程里已经**校验过**的会话；没有或已过期就返回 None。
-
-    M27 关键区分（和 M26b 的坑正好相反）：
-    * M26b 的 bug —— 用户**新输入**的凭据被缓存会话冒充成功 → 那必须每次都真校验；
-    * 这里 —— 只是**报告当前会话是否可用**，没有新凭据要校验 →
-      复用已校验过的会话（零网络）才是对的。
-
-    单例里的会话是**真校验过**的：显式路径一律用全新实例去问 NASA，
-    校验通过后才把单例换成它（M26b 的保证）。
-    """
-    cached = getattr(earthaccess, "_auth", None)
-    if cached is None or not getattr(cached, "authenticated", False):
-        return None
-    token = getattr(cached, "token", None) or {}
-    expires = token.get("expiration_date")
+def is_auth_valid(auth_obj: Any) -> bool:
+    """判断 earthaccess Auth 会话是否仍处于已认证且未过期状态。"""
+    if auth_obj is None or not getattr(auth_obj, "authenticated", False):
+        return False
+    token = getattr(auth_obj, "token", None) or {}
+    expires = token.get("expiration_date") if isinstance(token, dict) else None
     if expires:
         try:
             from datetime import datetime, timezone  # noqa: PLC0415
@@ -159,10 +152,16 @@ def _cached_session(earthaccess: Any) -> Any | None:
             if when.tzinfo is None:
                 when = when.replace(tzinfo=timezone.utc)
             if when <= datetime.now(timezone.utc):
-                return None
+                return False
         except Exception:  # noqa: BLE001 - 解析不了就当它还有效，别白白丢会话
             pass
-    return cached
+    return True
+
+
+def _cached_session(earthaccess: Any) -> Any | None:
+    """进程里已经**校验过**的会话；没有或已过期就返回 None。"""
+    cached = getattr(earthaccess, "_auth", None)
+    return cached if is_auth_valid(cached) else None
 
 
 def _netrc_candidates() -> list[Path]:
@@ -184,27 +183,31 @@ def _netrc_candidates() -> list[Path]:
     return uniq
 
 
+def _read_netrc_entry(path: Path) -> tuple[str, str] | None:
+    if not path.exists():
+        return None
+    try:
+        import netrc  # noqa: PLC0415
+
+        parsed = netrc.netrc(str(path))
+    except (ImportError, OSError, Exception):  # noqa: BLE001
+        return None
+    entry = parsed.authenticators(NETRC_HOST)
+    if entry and entry[0]:
+        return entry[0], entry[2] or ""
+    return None
+
+
 def netrc_credentials() -> tuple[str, str] | None:
     """从 netrc 文件里取 Earthdata 凭据。
 
     只做「主机名匹配 + 取出用户名」，密码仅在内存里用于登录，
     绝不打印或写日志。
     """
-    try:
-        import netrc  # noqa: PLC0415
-    except ImportError:  # pragma: no cover
-        return None
-
     for path in _netrc_candidates():
-        if not path.exists():
-            continue
-        try:
-            parsed = netrc.netrc(str(path))
-        except (OSError, netrc.NetrcParseError):
-            continue
-        entry = parsed.authenticators(NETRC_HOST)
-        if entry and entry[0]:
-            return entry[0], entry[2] or ""
+        found = _read_netrc_entry(path)
+        if found:
+            return found
     return None
 
 
@@ -223,20 +226,8 @@ def netrc_credential_file() -> Path | None:
     而 ``podaac-data-subscriber`` 只认 ``~/.netrc``（**点**）——两者不一致。
     适配层需要知道到底是哪一个文件在起作用，才能把它转成订阅器认得的形状。
     """
-    try:
-        import netrc  # noqa: PLC0415
-    except ImportError:  # pragma: no cover
-        return None
-
     for path in _netrc_candidates():
-        if not path.exists():
-            continue
-        try:
-            parsed = netrc.netrc(str(path))
-        except (OSError, netrc.NetrcParseError):
-            continue
-        entry = parsed.authenticators(NETRC_HOST)
-        if entry and entry[0]:
+        if _read_netrc_entry(path) is not None:
             return path
     return None
 
@@ -255,10 +246,8 @@ def credential_sources() -> list[dict[str, Any]]:
     )
     for path in _netrc_candidates():
         exists = path.exists()
-        has = False
-        if exists:
-            creds = netrc_credentials()
-            has = creds is not None
+        entry = _read_netrc_entry(path) if exists else None
+        has = entry is not None
         sources.append(
             {
                 "id": f"netrc:{path.name}",
@@ -507,69 +496,36 @@ def login_with_credentials(username: str, password: str, persist: bool = False) 
 
 def _try_login(earthaccess: Any, strategy: str, username: str = "", password: str = "") -> AuthResult:
     kwargs: dict[str, Any] = {"strategy": strategy}
-    # M26：临时写入、**用完就还原**。
-    # 旧实现把用户输入的密码永久留在 os.environ 里——earthaccess 的 environment
-    # 策略优先于 netrc，于是「一次失败的界面登录」会把整个进程的凭据钉死：
-    # 之后所有下载都先拿这组（可能是错的）密码去撞 URS；而且明文密码就躺在
-    # 进程环境里（dump 一下进程环境就能拿到）。这里在 finally 里恢复原值。
     restore: dict[str, str | None] = {}
     explicit = bool(username and password)
-    if explicit:
-        # earthaccess 0.19 的 login() 不接受 username/password 参数（M5 实测：
-        # 传了会 TypeError——旧实现的「显式凭据」路径从未真正生效，一直被
-        # netrc 兜底掩盖）。0.19 的显式凭据入口是 environment 策略：
-        # 写进程内环境变量（内存，不落盘），URS 校验失败即被拒绝。
-        for key, value in ((ENV_USER, username), (ENV_PASS, password)):
-            restore[key] = os.environ.get(key)
-            os.environ[key] = value
-        # 环境里若已经有 EARTHDATA_TOKEN，earthaccess 的 `_environment()` 会
-        # **优先用令牌、根本不看用户名口令**（`earthaccess/auth.py:291`）——
-        # 那这一趟就等于没校验口令。显式登录要校验的就是口令，
-        # 这里把令牌挪走（finally 里原样还回去）。
-        restore[ENV_TOKEN] = os.environ.get(ENV_TOKEN)
-        os.environ.pop(ENV_TOKEN, None)
-        kwargs["strategy"] = "environment"
     try:
-        if explicit:
-            # **必须用全新的 Auth 实例**（M26b 真机复核查出来的坑）。
-            #
-            # earthaccess 的 ``login()`` 走的是**模块级单例**
-            # （``earthaccess/__init__.py:73``：``_auth = Auth()``），
-            # 而 ``Auth.login()`` 开头就是：
-            #     if self.authenticated and (system == self.system): return self
-            # ——本进程一旦登录过，**任何**新凭据（哪怕用户名完全是错的）
-            # 都会直接拿到那份缓存会话，**根本不发给 NASA 校验**。
-            #
-            # 后果有两个，而且都是致命的：
-            #   ① 「登录成功」是假的——用户输错密码也显示「已连接」；
-            #   ② 失败后的**回落分支永远走不到**（没有失败就没有回落），
-            #      这正是自动审查判 R2「错密未回落」的原因。
-            #
-            # 用新实例，才能让「登录」这三个字名副其实。
-            fresh = earthaccess.Auth()
-            logged = fresh.login(**kwargs)
-            # ``Auth.login()`` 返回自身；万一将来换了实现返回别的对象，也不丢结果。
-            auth = logged if logged is not None else fresh
-        else:
-            # M27：自动路径（**没有用户新输入的凭据**）可以复用已校验过的会话——
-            # 只是报告当前会话能不能用，不必每次开页都去问 NASA。
-            # 显式路径（上面那个分支）**永远**用全新实例，M26b 的保证不动。
-            cached = _cached_session(earthaccess)
-            auth = cached if cached is not None else earthaccess.login(**kwargs)
+        with _ENV_AUTH_LOCK:
+            if explicit:
+                for key, value in ((ENV_USER, username), (ENV_PASS, password)):
+                    restore[key] = os.environ.get(key)
+                    os.environ[key] = value
+                restore[ENV_TOKEN] = os.environ.get(ENV_TOKEN)
+                os.environ.pop(ENV_TOKEN, None)
+                kwargs["strategy"] = "environment"
+            try:
+                if explicit:
+                    fresh = earthaccess.Auth()
+                    logged = fresh.login(**kwargs)
+                    auth = logged if logged is not None else fresh
+                else:
+                    cached = _cached_session(earthaccess)
+                    auth = cached if cached is not None else earthaccess.login(**kwargs)
+            finally:
+                for key, value in restore.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
     except Exception as exc:  # noqa: BLE001 - earthaccess 会抛多种异常
         kind, message = _classify_error(exc)
         return AuthResult(False, strategy=strategy, message=message, kind=kind)
-    finally:
-        for key, value in restore.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
     if auth is not None and getattr(auth, "authenticated", False):
         if explicit:
-            # 校验通过后，把 earthaccess 的模块级单例也换成**刚校验过的这组**会话：
-            # ``earthaccess.search_data()`` 等 API 只认那个单例（它们拿不到我们手里的实例）。
-            # 失败时**不碰**单例——用户输错一次密码，不该把还能用的会话弄丢。
             try:
                 earthaccess._auth = auth  # noqa: SLF001 - 公开 API 做不到，只能换掉单例
             except Exception:  # noqa: BLE001 - 换不掉也不该让登录失败
@@ -581,58 +537,83 @@ def _try_login(earthaccess: Any, strategy: str, username: str = "", password: st
             message="已连接 NASA Earthdata",
             auth=auth,
         )
-    return AuthResult(False, strategy=strategy, message="Earthdata 拒绝了该凭据")
+    return AuthResult(False, strategy=strategy, message="Earthdata 拒绝了该凭据", kind=KIND_CREDENTIAL)
 
 
-def _persist_netrc(username: str, password: str) -> list[Path]:
-    """把凭据写进 netrc（权限 600）。仅在用户显式要求时调用。
-
-    M26：**两份都写**。
-    earthaccess 0.19 在 Windows 上读 ``~/_netrc``（**下划线**，
-    见 ``earthaccess/auth.py:49`` 的 ``sys_netrc_name``），
-    订阅器与标准库 netrc 读 ``~/.netrc``（**点**）。
-    旧实现只写点号那一份 —— 于是「凭据明明保存了」，earthaccess 下一轮
-    读的却还是旧密码那条 ``_netrc``；等旧 token 过期，自动登录就用旧密码去撞
-    URS，用户看到的就是一句莫名其妙的「凭据被拒绝」。
-    返回实际写成功的文件列表。
-    """
+def persist_netrc_entry(host: str, username: str, password: str) -> list[Path]:
+    """原子更新 netrc 中指定主机条目，保留其他主机、default 与 macdef 宏定义。"""
     import netrc  # noqa: PLC0415
 
+    candidates: list[Path] = []
+    home = Path.home()
+    candidates.extend([home / ".netrc", home / "_netrc"])
+    userprofile = os.environ.get("USERPROFILE")
+    if userprofile:
+        up = Path(userprofile)
+        candidates.extend([up / "_netrc", up / ".netrc"])
+    seen: set[str] = set()
+    targets: list[Path] = []
+    for p in candidates:
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            targets.append(p)
+
     written: list[Path] = []
-    for path in (Path.home() / ".netrc", Path.home() / "_netrc"):
+    for path in targets:
         try:
-            # 旧实现有两处必炸：
-            #   ① netrc.netrc() **无参**会直接 open ~/.netrc，文件不存在就抛
-            #      FileNotFoundError（不是「返回空对象」）；
-            #   ② 标准库的 netrc 对象**没有 to_string()** 方法（那是它内部
-            #      __repr__ 的东西）→ AttributeError。
-            # 两条都意味着：**这段保存逻辑从来没成功执行过一次**，
-            # 用户在界面登录过了，netrc 里的密码却还是旧的。
-            # 现在自己解析、自己序列化。
-            hosts: dict[str, tuple[str, str, str]] = {}
+            hosts: dict[str, tuple[str, str | None, str | None]] = {}
+            macros: dict[str, list[str]] = {}
             if path.exists():
                 try:
-                    hosts = dict(netrc.netrc(str(path)).hosts)
+                    parsed = netrc.netrc(str(path))
+                    hosts = dict(parsed.hosts)
+                    macros = dict(parsed.macros)
                 except (OSError, netrc.NetrcParseError):
                     hosts = {}
-            hosts[NETRC_HOST] = (username, "", password)
+                    macros = {}
+            hosts[host] = (username, "", password)
             lines: list[str] = []
-            for host, entry in hosts.items():
-                login, account, pwd = entry
-                lines.append(f"machine {host}")
-                if login:
-                    lines.append(f"\tlogin {login}")
+            for h_name, entry in hosts.items():
+                login_u, account, pwd = entry
+                lines.append("default" if h_name == "default" else f"machine {h_name}")
+                if login_u:
+                    lines.append(f"\tlogin {login_u}")
                 if account:
                     lines.append(f"\taccount {account}")
                 if pwd:
                     lines.append(f"\tpassword {pwd}")
                 lines.append("")
-            path.write_text("\n".join(lines), encoding="utf-8")
+            for m_name, m_lines in macros.items():
+                lines.append(f"macdef {m_name}")
+                for ml in m_lines:
+                    lines.append(ml.rstrip("\r\n"))
+                lines.append("")
+            content = ("\n".join(lines) + "\n") if lines else ""
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
             written.append(path)
         except OSError:
             continue
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
     return written
+
+
+def _persist_netrc(username: str, password: str) -> list[Path]:
+    """把 Earthdata 凭据写入 netrc（权限 600）。仅在用户显式要求时调用。"""
+    return persist_netrc_entry(NETRC_HOST, username, password)

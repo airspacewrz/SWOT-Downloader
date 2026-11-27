@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
+import sys
 import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 
 from . import auth as auth_mod
@@ -25,6 +27,59 @@ STATUS_PAUSED = "paused"
 STATUS_DONE = "done"
 STATUS_ERROR = "error"
 STATUS_CANCELLED = "cancelled"
+
+
+def sanitize_collection_name(collection: str) -> str:
+    """校验集合目录名，禁止路径穿越或非法分隔符。"""
+    cleaned = (collection or "").strip()
+    if not cleaned or cleaned in {".", ".."} or ".." in cleaned:
+        raise ValueError(f"非法的集合名称: {collection!r}")
+    if "/" in cleaned or "\\" in cleaned or ":" in cleaned or "\x00" in cleaned:
+        raise ValueError(f"非法的集合名称: {collection!r}")
+    return cleaned
+
+
+def _safe_collection_dir(root: Path, collection: str) -> Path:
+    name = sanitize_collection_name(collection)
+    base = root.resolve()
+    target = (base / name).resolve()
+    if not target.is_relative_to(base) or target == base:
+        raise ValueError(f"集合目录越界: {collection!r}")
+    return target
+
+
+def _safe_extract_zip(zip_path: Path, target_dir: Path) -> list[Path]:
+    """安全解压数据 ZIP，防御 Zip-Slip 与符号链接，并返回本次写出的文件列表。"""
+    dest = target_dir.resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    extracted_files: list[Path] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        for info in infos:
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK:
+                raise ValueError(f"拒绝包含符号链接的条目: {info.filename}")
+            norm = info.filename.replace("\\", "/")
+            if not norm or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+                raise ValueError(f"检测到非法绝对路径: {info.filename}")
+            pure = PurePosixPath(norm)
+            for part in pure.parts:
+                if part in {"", ".", ".."} or ":" in part:
+                    raise ValueError(f"检测到路径穿越条目: {info.filename}")
+            out_path = (dest / Path(*pure.parts)).resolve()
+            if not out_path.is_relative_to(dest):
+                raise ValueError(f"检测到目录逃逸条目: {info.filename}")
+        for info in infos:
+            pure = PurePosixPath(info.filename.replace("\\", "/"))
+            out_path = (dest / Path(*pure.parts)).resolve()
+            if info.is_dir():
+                out_path.mkdir(parents=True, exist_ok=True)
+                continue
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_fh, out_path.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, length=65536)
+            extracted_files.append(out_path)
+    return extracted_files
 
 
 class DownloadCancelled(Exception):
@@ -110,16 +165,23 @@ class DownloadManager:
         root: str | Path = "./SWOT_data",
         workers: int = 6,
         on_event: EventHook | None = None,
+        *,
+        restore_state: bool = True,
+        persist_state: bool = True,
     ) -> None:
         self.root = Path(root).expanduser()
         self.workers = max(1, min(workers, 12))
         self.on_event = on_event
+        self._persist_state = bool(persist_state)
         self._tasks: dict[str, DownloadTask] = {}
         self._order: list[str] = []
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="swot-dl")
         # AVISO+ 官方要求同时连接控制在 1–2 个：使用独立线程池与信号量硬隔离
-        raw_aviso_workers = int(os.environ.get("AVISO_MAX_WORKERS") or 2)
+        try:
+            raw_aviso_workers = int(os.environ.get("AVISO_MAX_WORKERS") or 2)
+        except (TypeError, ValueError):
+            raw_aviso_workers = 2
         self._aviso_workers = max(1, min(raw_aviso_workers, 2))
         self._aviso_pool = ThreadPoolExecutor(
             max_workers=self._aviso_workers,
@@ -142,7 +204,8 @@ class DownloadManager:
         self._auth_msg = ""
         self._auth_lock = threading.Lock()
         # M9：队列持久化——重启后恢复任务（未完成的自动续跑）
-        self._restore_state()
+        if restore_state:
+            self._restore_state()
 
     # ---------------------------------------------------------------- 队列
 
@@ -161,6 +224,7 @@ class DownloadManager:
         还容易把半截文件写坏。失败/已取消的条目不拦（重新加入是正常操作，
         行内「重试」也走同一条路）。显式 ``force=True`` 时不拦。
         """
+        collection = sanitize_collection_name(collection)
         ids: list[str] = []
         with self._lock:
             # 现有任务的身份表：完成过的也算（文件已在盘上，没必要再排一遍）
@@ -205,13 +269,20 @@ class DownloadManager:
             self.save_state()
         return ids
 
+    def invalidate_auth(self) -> None:
+        """清掉缓存的 Earthdata 登录会话（切换账号或 token 过期后强制重新认证）。"""
+        with self._auth_lock:
+            self._auth_ok = False
+            self._auth_obj = None
+            self._auth_msg = ""
+
     def _ensure_login(self) -> tuple[bool, str]:
         """确保 earthaccess 已登录。earthaccess 未登录时 download() 会静默返回空列表。"""
-        if self._auth_ok:
-            return True, ""
         with self._auth_lock:
-            if self._auth_ok:
+            if self._auth_ok and auth_mod.is_auth_valid(self._auth_obj):
                 return True, ""
+            self._auth_ok = False
+            self._auth_obj = None
             result = auth_mod.login()
             if result.ok:
                 self._auth_ok = True
@@ -298,8 +369,12 @@ class DownloadManager:
             self._finish(task_id, STATUS_ERROR, f"Earthdata 未登录：{message}")
             return
 
-        target_dir = self.root / task.collection
-        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            target_dir = _safe_collection_dir(self.root, task.collection)
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except ValueError as exc:
+            self._finish(task_id, STATUS_ERROR, str(exc))
+            return
 
         self._start(task_id, "连接 Earthdata…")
 
@@ -340,9 +415,10 @@ class DownloadManager:
 
         tmp_path = target_path.with_suffix(target_path.suffix + ".part")
         # M7：网络重试（3 次尝试，退避 2s/5s）——连接级错误与 5xx/429 重试，
-        # 4xx 不重试（URL/凭据问题，重试无意义）。对标官方下载器的健壮性。
+        # 4xx 不重试（URL/凭据问题，重试无意义；401 失效重登一次）。对标官方下载器的健壮性。
         # M24：改成 HTTP Range 断点续传——失败保留半截文件，下次接着下。
         downloaded_ok = False
+        reauthed = False
         last_err = ""
         retry_note = ""
         resume_note = ""
@@ -351,8 +427,7 @@ class DownloadManager:
                 return
             if task.pause_requested:
                 # 暂停请求在重试退避期间到达：直接落暂停，不再发新请求
-                task.pause_requested = False
-                self._update(task_id, status=STATUS_PAUSED, speed_mbps=0.0,
+                self._update(task_id, status=STATUS_PAUSED, pause_requested=False, speed_mbps=0.0,
                              message=f"已暂停 · 已下载 {task.received_mb:.1f} MB，可继续")
                 self.save_state()
                 return
@@ -415,8 +490,7 @@ class DownloadManager:
                     # 暂停不是取消：半截文件**保留**，继续时走 Range 接着下（M30）。
                     # 这里才是暂停真正落地的地方——worker 停下后才把状态交出去，
                     # 在那之前界面显示「正在暂停…」，不允许「继续」（防双 worker）。
-                    task.pause_requested = False
-                    self._update(task_id, status=STATUS_PAUSED, speed_mbps=0.0,
+                    self._update(task_id, status=STATUS_PAUSED, pause_requested=False, speed_mbps=0.0,
                                  message=f"已暂停 · 已下载 {task.received_mb:.1f} MB，可继续")
                     self.save_state()
                     return
@@ -424,6 +498,16 @@ class DownloadManager:
                 self._finish(task_id, STATUS_CANCELLED, "已取消")
                 return
             except HttpStatusError as exc:
+                if exc.status == 401 and not reauthed:
+                    reauthed = True
+                    self.invalidate_auth()
+                    ok2, _ = self._ensure_login()
+                    if ok2:
+                        try:
+                            session = self._auth_obj.get_session()
+                            continue
+                        except Exception:  # noqa: BLE001
+                            pass
                 last_err = str(exc)
                 if exc.status < 500 and exc.status != 429:
                     self._finish(task_id, STATUS_ERROR, last_err)
@@ -447,32 +531,45 @@ class DownloadManager:
         # 先对原始包做校验（官方下载器也是按校验和判定续传，比只看大小可靠）。
         # 必须在解压之前算——解压后就没有原始包可校验了。
         verified = False
-        note = retry_note
+        check_note = ""
         if task.checksum and path.is_file():
             algo = (task.checksum_algo or "MD5").lower()
             digest = _checksum_file(path, algo)
             if digest and digest.lower() == task.checksum.lower():
                 verified = True
-                note = " · 校验通过"
+                check_note = " · 校验通过"
             else:
-                note = " · 校验不一致，请复查"
+                path.unlink(missing_ok=True)
+                got_txt = (digest or "unknown")[:12]
+                self._finish(
+                    task_id,
+                    STATUS_ERROR,
+                    f"文件校验失败（期望 {algo.upper()} {task.checksum[:12]}…，实际 {got_txt}…），请重试下载",
+                )
+                return
 
-        # 河/湖矢量产品是 zip，解开后用户直接就能用
+        note = f"{check_note}{resume_note}{retry_note}"
+
+        # 河/湖矢量产品是 zip，解开后用户直接就能用（仅计本次解压出的文件体积）
         extracted = False
+        extracted_files: list[Path] = []
         if path.suffix.lower() == ".zip":
             try:
-                with zipfile.ZipFile(path) as zf:
-                    zf.extractall(target_dir)
+                extracted_files = _safe_extract_zip(path, target_dir)
                 path.unlink(missing_ok=True)
                 path = target_dir
                 extracted = True
             except zipfile.BadZipFile:
-                pass
+                extracted_files = []
+            except ValueError as exc:
+                path.unlink(missing_ok=True)
+                self._finish(task_id, STATUS_ERROR, f"压缩包存在安全风险：{exc}")
+                return
 
         actual_mb = downloaded_mb
-        if path.is_dir():
+        if extracted:
             try:
-                actual_mb = sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) / (1024 * 1024)
+                actual_mb = sum(f.stat().st_size for f in extracted_files if f.is_file()) / (1024 * 1024)
             except OSError:
                 actual_mb = downloaded_mb
 
@@ -541,8 +638,12 @@ class DownloadManager:
             self._finish(task_id, STATUS_ERROR, "缺少 AVISO+ 下载地址")
             return
 
-        target_dir = self.root / task.collection
-        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            target_dir = _safe_collection_dir(self.root, task.collection)
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except ValueError as exc:
+            self._finish(task_id, STATUS_ERROR, str(exc))
+            return
 
         filename = source.rsplit("/", 1)[-1].split("?")[0]
         filename = filename.replace("\\", "/").rsplit("/", 1)[-1]
@@ -585,8 +686,7 @@ class DownloadManager:
                 if task.status == STATUS_PAUSED:
                     return
                 if task.pause_requested:
-                    task.pause_requested = False
-                    self._update(task_id, status=STATUS_PAUSED, speed_mbps=0.0,
+                    self._update(task_id, status=STATUS_PAUSED, pause_requested=False, speed_mbps=0.0,
                                  message=f"已暂停 · 已下载 {task.received_mb:.1f} MB，可继续")
                     self.save_state()
                     return
@@ -638,8 +738,7 @@ class DownloadManager:
                     if token is not None and self._run_token.get(task_id) != token:
                         return
                     if task.pause_requested or task.status == STATUS_PAUSED:
-                        task.pause_requested = False
-                        self._update(task_id, status=STATUS_PAUSED, speed_mbps=0.0,
+                        self._update(task_id, status=STATUS_PAUSED, pause_requested=False, speed_mbps=0.0,
                                      message=f"已暂停 · 已下载 {task.received_mb:.1f} MB，可继续")
                         self.save_state()
                         return
@@ -706,14 +805,20 @@ class DownloadManager:
         只在任务状态切换点调用（enqueue/取消/完成/清理），进度更新不落盘。
         写盘失败静默——持久化不能反过来影响下载本身。
         """
+        if not self._persist_state:
+            return
         try:
             with self._lock:
                 tasks = [self._tasks[i].to_dict() for i in self._order if i in self._tasks]
             tasks = tasks[-self.STATE_LIMIT:]
             self.root.mkdir(parents=True, exist_ok=True)
-            self._state_path().write_text(
+            path = self._state_path()
+            tmp = path.with_suffix(f".tmp.{threading.get_ident()}")
+            tmp.write_text(
                 json.dumps({"saved_at": time.time(), "tasks": tasks}, ensure_ascii=False),
-                encoding="utf-8")
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
         except (OSError, TypeError):
             pass
 
@@ -888,7 +993,11 @@ class DownloadManager:
         filename = source.rsplit("/", 1)[-1].split("?")[0].replace("\\", "/").rsplit("/", 1)[-1]
         if not filename or filename in (".", "..") or ".." in filename or not task.collection:
             return None
-        return self.root / task.collection / (filename + ".part")
+        try:
+            cdir = _safe_collection_dir(self.root, task.collection)
+        except ValueError:
+            return None
+        return cdir / (filename + ".part")
 
     def get_task(self, task_id: str) -> DownloadTask | None:
         """按 id 取任务（只读）。"""
@@ -1087,13 +1196,16 @@ class DownloadManager:
                      started_at=time.time(), speed_mbps=0.0, pause_requested=False)
 
     def _update(self, task_id: str, **kwargs: Any) -> None:
-        task = self._tasks.get(task_id)
-        if task is None:
-            return
-        for key, value in kwargs.items():
-            if hasattr(task, key):
-                setattr(task, key, value)
-        self._emit({"type": "task", "task": task.to_dict()})
+        snap: dict[str, Any] | None = None
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return
+            for key, value in kwargs.items():
+                if hasattr(task, key):
+                    setattr(task, key, value)
+            snap = task.to_dict()
+        self._emit({"type": "task", "task": snap})
 
     def _finish(self, task_id: str, status: str, message: str, **kwargs: Any) -> None:
         kwargs.setdefault("speed_mbps", 0.0)  # 结束的任务不该挂着上一秒的网速
@@ -1197,11 +1309,23 @@ def _stream_fetch(
         resumed = have > 0 and status == 206
         if have and not resumed:
             have = 0  # 服务端不认 Range → 只能从头下
+        elif resumed:
+            cr = str(resp.headers.get("content-range") or "").strip()
+            if cr.lower().startswith("bytes "):
+                span_part = cr[6:].split("/", 1)[0].strip()
+                if "-" in span_part:
+                    try:
+                        range_start = int(span_part.split("-", 1)[0].strip())
+                        if range_start != have:
+                            have = 0
+                            resumed = False
+                    except ValueError:
+                        pass
         try:
-            total = int(resp.headers.get("content-length") or 0)
+            cl = int(resp.headers.get("content-length") or 0)
         except (TypeError, ValueError):
-            total = 0
-        total = total + have
+            cl = 0
+        total = (cl + have) if cl > 0 else 0
         received = have
         tmp_path.parent.mkdir(parents=True, exist_ok=True)
         with tmp_path.open("ab" if resumed else "wb") as f:
@@ -1238,9 +1362,9 @@ def reveal_in_file_manager(path: str | Path) -> tuple[bool, str]:
         return False, "文件已不在磁盘上（可能被移动或删除）"
     try:
         if os.name == "nt":
-            # 必须自己带上内层引号：explorer 的 /select 参数按逗号切，
-            # 路径里有空格时不给引号会解析错。
-            subprocess.Popen(f'explorer /select,"{target}"')  # noqa: S603
+            subprocess.Popen(["explorer", "/select,", str(target)])  # noqa: S603
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(target)])  # noqa: S603
         else:
             subprocess.Popen(["xdg-open", str(target.parent)])  # noqa: S603
     except OSError as exc:

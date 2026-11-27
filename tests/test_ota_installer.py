@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 import tempfile
 import threading
@@ -11,8 +12,11 @@ import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
+import scripts.build_ota_release as release_builder
 from scripts.build_ota_release import build_release
+from swot_tool.ota.config import DEFAULT_GITHUB_REPO
 from swot_tool.ota.downloader import compute_sha256, download_and_verify
 from swot_tool.ota.installer import (
     apply_payload_dir,
@@ -153,6 +157,7 @@ class BackupRestoreAndPackagerTests(unittest.TestCase):
         (app_root / "regions" / "builtin.kml").write_text("<kml>builtin</kml>", encoding="utf-8")
         (app_root / "regions" / "uploads" / "user_poly.kml").write_text("<kml>user</kml>", encoding="utf-8")
         (app_root / "run.py").write_text("# run 1.0\n", encoding="utf-8")
+        (app_root / "test_environment.py").write_text("# env check\n", encoding="utf-8")
         (app_root / "SWOT_data").mkdir(parents=True, exist_ok=True)
         (app_root / "SWOT_data" / "downloads.json").write_text('{"keep": true}', encoding="utf-8")
         (app_root / ".git").mkdir(parents=True, exist_ok=True)
@@ -250,8 +255,59 @@ class BackupRestoreAndPackagerTests(unittest.TestCase):
             self.assertIn("swot_tool/__init__.py", names)
             self.assertIn("web/index.html", names)
             self.assertIn("regions/builtin.kml", names)
+            self.assertIn("test_environment.py", names)
             self.assertFalse(any(n.startswith(("SWOT_data/", ".git/", ".venv", "dist/")) for n in names))
             self.assertFalse(any("uploads/" in n or "__pycache__/" in n for n in names))
+
+    def test_build_ota_release_defaults_min_python_and_default_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_root = root / "repo"
+            self._populate_mock_app(app_root, version="1.0.0")
+
+            summary = build_release(project_root=app_root, output_dir=root / "out_default")
+            manifest = json.loads(Path(str(summary["manifest_path"])).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["min_python"], "3.12")
+            self.assertEqual(
+                manifest["asset_url"],
+                f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v1.0.0/swot-console-1.0.0.zip",
+            )
+
+            with mock.patch.object(release_builder, "DEFAULT_GITHUB_REPO", ""):
+                with self.assertRaises(ValueError):
+                    build_release(project_root=app_root, output_dir=root / "out_missing")
+
+    def test_apply_payload_dir_atomic_rollback_on_replace_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_root = root / "app"
+            self._populate_mock_app(app_root, version="1.0.0")
+
+            new_payload = root / "payload_110"
+            (new_payload / "swot_tool").mkdir(parents=True, exist_ok=True)
+            (new_payload / "swot_tool" / "__init__.py").write_text('__version__ = "1.1.0"\n', encoding="utf-8")
+            (new_payload / "web").mkdir(parents=True, exist_ok=True)
+            (new_payload / "web" / "index.html").write_text("<h1>1.1.0</h1>", encoding="utf-8")
+            (new_payload / "scripts").mkdir(parents=True, exist_ok=True)
+            (new_payload / "scripts" / "tool.py").write_text("print(2)\n", encoding="utf-8")
+
+            real_replace = os.replace
+
+            def failing_replace(src: object, dst: object) -> None:
+                if Path(str(dst)).name == ".web.ota_old":
+                    raise OSError("simulated disk lock on web")
+                real_replace(src, dst)
+
+            with mock.patch("swot_tool.ota.installer.os.replace", side_effect=failing_replace):
+                with self.assertRaises(OSError):
+                    apply_payload_dir(new_payload, app_root)
+
+            # swot_tool 已交换但在异常时必须自动还原回 1.0.0，且不留临时目录
+            self.assertIn("1.0.0", (app_root / "swot_tool" / "__init__.py").read_text(encoding="utf-8"))
+            self.assertTrue((app_root / "swot_tool" / "old_only.py").is_file())
+            self.assertEqual((app_root / "web" / "index.html").read_text(encoding="utf-8"), "<h1>1.0.0</h1>")
+            leftovers = [p.name for p in app_root.iterdir() if ".ota_new" in p.name or ".ota_old" in p.name]
+            self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":

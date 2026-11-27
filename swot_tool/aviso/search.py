@@ -286,6 +286,7 @@ def search(
 
     # 汇总周期失败与交叉校验告警，按 (cycle, pass) 去重（reproc 优先于 forward）
     failed_cycles_set: set[int] = set()
+    primary_ok_cycles: set[int] = set()
     mismatch_warnings = 0
     same_branch_dups = 0
 
@@ -296,6 +297,8 @@ def search(
         if err:
             failed_cycles_set.add(dir_cycle)
             continue
+        if branch_name in ("reproc", ""):
+            primary_ok_cycles.add(dir_cycle)
         rank = _BRANCH_PRIORITY.get(branch_name, 9)
         for entry in entries:
             parsed = parse_aviso_filename(entry.name)
@@ -317,6 +320,8 @@ def search(
                     same_branch_dups += 1
                     if stamp > prev_stamp:
                         dedup[key] = (rank, stamp, parsed, entry, branch_name)
+
+    failed_cycles_set -= primary_ok_cycles
 
     # 过滤并转为 Granule
     pat = query.effective_pattern()

@@ -154,7 +154,10 @@ class TestAvisoDownload(unittest.TestCase):
                 "machine urs.earthdata.nasa.gov\n\tlogin nasa_u\n\tpassword nasa_p\n",
                 encoding="utf-8",
             )
-            with mock.patch("pathlib.Path.home", return_value=home):
+            with (
+                mock.patch("pathlib.Path.home", return_value=home),
+                mock.patch.dict(os.environ, {"USERPROFILE": str(home), "HOME": str(home)}),
+            ):
                 # Failed login must NOT touch netrc or session memory
                 fail = aviso_auth.login_with_credentials(
                     "ocean@example.com", "wrong", persist=True, probe_url=probe

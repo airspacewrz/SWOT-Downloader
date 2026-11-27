@@ -259,7 +259,7 @@ class TdsClient:
         removed = 0
         with self._cache_lock:
             for item in cdir.iterdir():
-                if item.is_file() and item.suffix in (".json", ".xml", ".tmp"):
+                if item.is_file() and (".tmp" in item.suffixes or item.suffix in (".json", ".xml", ".tmp")):
                     try:
                         item.unlink(missing_ok=True)
                         removed += 1

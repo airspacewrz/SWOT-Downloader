@@ -27,7 +27,7 @@ PROTECTED_ROOT_NAMES = frozenset({
 })
 PROTECTED_PREFIXES = (".venv",)
 MANAGED_DIRS = ("swot_tool", "web", "scripts")
-MANAGED_ROOT_FILES = ("run.py", "requirements.txt", "README.md", "LICENSE")
+MANAGED_ROOT_FILES = ("run.py", "requirements.txt", "README.md", "LICENSE", "test_environment.py")
 
 _MAX_ZIP_FILES = 5000
 _MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250 MiB
@@ -172,21 +172,65 @@ def apply_payload_dir(payload_dir: str | Path, app_root: str | Path) -> None:
     if not (src_root / "web" / "index.html").is_file():
         raise OtaError("待安装载荷缺少 web/index.html", code="invalid_package")
 
-    for dir_name in MANAGED_DIRS:
-        src_dir = src_root / dir_name
-        dst_dir = dst_root / dir_name
-        if src_dir.is_dir():
+    staged: list[tuple[Path, Path, Path]] = []
+    try:
+        for dir_name in MANAGED_DIRS:
+            src_dir = src_root / dir_name
+            dst_dir = dst_root / dir_name
+            if not src_dir.is_dir():
+                continue
+            stage_new = dst_root / f".{dir_name}.ota_new"
+            stage_old = dst_root / f".{dir_name}.ota_old"
+            if stage_new.exists():
+                retry_fs(lambda p=stage_new: shutil.rmtree(p))
+            if stage_old.exists():
+                retry_fs(lambda p=stage_old: shutil.rmtree(p))
+            shutil.copytree(src_dir, stage_new, ignore=_ignore_pycache_and_uploads)
+            staged.append((dst_dir, stage_new, stage_old))
+    except Exception:
+        for _, stage_new, _ in staged:
+            if stage_new.exists():
+                shutil.rmtree(stage_new, ignore_errors=True)
+        raise
+
+    swapped: list[tuple[Path, Path, bool]] = []
+    try:
+        for dst_dir, stage_new, stage_old in staged:
+            had_old = dst_dir.exists()
+            if had_old:
+                retry_fs(lambda p=dst_dir, o=stage_old: os.replace(p, o))
+            retry_fs(lambda n=stage_new, p=dst_dir: os.replace(n, p))
+            swapped.append((dst_dir, stage_old, had_old))
+
+        _copy_managed_regions(src_root / "regions", dst_root / "regions")
+
+        for file_name in MANAGED_ROOT_FILES:
+            src_file = src_root / file_name
+            dst_file = dst_root / file_name
+            if src_file.is_file() and not _is_protected_root_entry(file_name):
+                tmp_file = dst_root / f".{file_name}.ota_tmp"
+                retry_fs(lambda s=src_file, t=tmp_file: shutil.copy2(s, t))
+                retry_fs(lambda t=tmp_file, d=dst_file: os.replace(t, d))
+    except Exception:
+        for dst_dir, stage_old, had_old in reversed(swapped):
             if dst_dir.exists():
-                retry_fs(lambda p=dst_dir: shutil.rmtree(p))
-            shutil.copytree(src_dir, dst_dir, ignore=_ignore_pycache_and_uploads)
+                try:
+                    retry_fs(lambda p=dst_dir: shutil.rmtree(p))
+                except OSError:
+                    pass
+            if had_old and stage_old.exists():
+                try:
+                    retry_fs(lambda o=stage_old, p=dst_dir: os.replace(o, p))
+                except OSError:
+                    pass
+        for _, stage_new, _ in staged:
+            if stage_new.exists():
+                shutil.rmtree(stage_new, ignore_errors=True)
+        raise
 
-    _copy_managed_regions(src_root / "regions", dst_root / "regions")
-
-    for file_name in MANAGED_ROOT_FILES:
-        src_file = src_root / file_name
-        dst_file = dst_root / file_name
-        if src_file.is_file() and not _is_protected_root_entry(file_name):
-            retry_fs(lambda s=src_file, d=dst_file: shutil.copy2(s, d))
+    for _, stage_old, _ in staged:
+        if stage_old.exists():
+            shutil.rmtree(stage_old, ignore_errors=True)
 
 
 def create_backup(

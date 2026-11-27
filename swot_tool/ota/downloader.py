@@ -31,12 +31,34 @@ def compute_sha256(file_path: str | Path) -> str:
     return h.hexdigest().lower()
 
 
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跨主机重定向时剥离 Authorization 与 GitHub API Accept 头。"""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        orig_host = (urlparse(req.full_url).hostname or "").lower()
+        next_host = (urlparse(newurl).hostname or "").lower()
+        if next_host != orig_host:
+            new_req.remove_header("Authorization")
+            if orig_host == "api.github.com":
+                new_req.remove_header("Accept")
+        return new_req
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SafeAuthRedirectHandler())
+
+
 def _download_headers_for(url: str) -> dict[str, str]:
+    host = (urlparse(url).hostname or "").lower()
+    accept = "application/octet-stream" if host == "api.github.com" else "application/octet-stream, application/zip, */*"
     headers = {
         "User-Agent": _USER_AGENT,
-        "Accept": "application/octet-stream, application/zip, */*",
+        "Accept": accept,
     }
-    host = (urlparse(url).hostname or "").lower()
     if host in _GITHUB_TOKEN_HOSTS:
         token = auth_token()
         if token:
@@ -76,7 +98,7 @@ def download_and_verify(
     total_bytes = int(release.size_bytes or 0)
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
             cl_raw = resp.headers.get("Content-Length")
             if cl_raw and cl_raw.strip().isdigit():
                 total_bytes = int(cl_raw.strip())

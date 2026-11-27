@@ -205,25 +205,45 @@ def cmd_download(args: argparse.Namespace) -> int:
     print(f"准备下载 {len(chosen)} 个文件 → {Path(args.output).absolute()}")
 
     backend = "aviso" if prov == "aviso" else "earthaccess"
-    manager = DownloadManager(args.output, workers=args.workers)
-    manager.enqueue([g.to_dict() for g in chosen], result.resolved_collection, backend=backend)
+    manager = DownloadManager(
+        args.output,
+        workers=args.workers,
+        restore_state=False,
+        persist_state=False,
+    )
+    enqueued_ids = set(manager.enqueue([g.to_dict() for g in chosen], result.resolved_collection, backend=backend))
     total = sum(g.size_mb for g in chosen)
-    print(f"已入队 {len(chosen)} 个文件，合计约 {total / 1024:.2f} GB")
+    print(f"已入队 {len(enqueued_ids)} 个文件，合计约 {total / 1024:.2f} GB")
     print("按 Ctrl+C 停止。")
+    interrupted = False
     try:
         import time
         while True:
             time.sleep(1)
             snap = manager.snapshot()
-            counts = snap["counts"]
-            if not (counts.get("queued") or counts.get("running")):
+            mine = [t for t in snap["tasks"] if t["id"] in enqueued_ids]
+            c_queued = sum(1 for t in mine if t["status"] == "queued")
+            c_running = sum(1 for t in mine if t["status"] == "running")
+            c_done = sum(1 for t in mine if t["status"] == "done")
+            c_error = sum(1 for t in mine if t["status"] == "error")
+            if not (c_queued or c_running):
                 break
-            print(f"  排队 {counts.get('queued', 0)} · 下载中 {counts.get('running', 0)}"
-                  f" · 完成 {counts.get('done', 0)} · 失败 {counts.get('error', 0)}", flush=True)
+            print(f"  排队 {c_queued} · 下载中 {c_running}"
+                  f" · 完成 {c_done} · 失败 {c_error}", flush=True)
     except KeyboardInterrupt:
         print("\n已停止。")
+        interrupted = True
         manager.cancel_all()
+    final_snap = manager.snapshot()
+    failed = [t for t in final_snap["tasks"] if t["id"] in enqueued_ids and t["status"] == "error"]
     manager.shutdown()
+    if interrupted:
+        return 1
+    if failed:
+        print(f"✗ {len(failed)} 个文件下载失败：", file=sys.stderr)
+        for t in failed[:5]:
+            print(f"  - {t['title']}: {t['message']}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -247,7 +267,7 @@ def cmd_auth(args: argparse.Namespace) -> int:
             print(f"  {mark} {s['label']} — {s['detail']}")
         return 0 if result.ok else 1
 
-    result = auth_mod.login(interactive=True)
+    result = auth_mod.login(interactive=True, persist=True)
     print(("✓ " if result.ok else "✗ ") + (result.message or ""))
     print("\n凭据来源：")
     for s in auth_mod.credential_sources():
@@ -257,6 +277,52 @@ def cmd_auth(args: argparse.Namespace) -> int:
 
 
 _APP_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415
+
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        STILL_ACTIVE = 259
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    import os  # noqa: PLC0415
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _running_server_lock(data_root: Path) -> dict | None:
+    lock_path = data_root / ".server.lock"
+    if not lock_path.is_file():
+        return None
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    if pid > 0 and _is_pid_alive(pid):
+        return data
+    return None
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -300,6 +366,14 @@ def cmd_update(args: argparse.Namespace) -> int:
             return 0
 
         if getattr(args, "rollback", False):
+            lock_info = _running_server_lock(data_root)
+            if lock_info is not None:
+                print(
+                    f"✗ 检测到正在运行的 SWOT Web 控制台 (PID {lock_info.get('pid')}，端口 {lock_info.get('port')})。"
+                    "请先停止 Web 服务，或直接在网页端触发回滚。",
+                    file=sys.stderr,
+                )
+                return 1
             backups = list_backups(mgr.backups_root)
             if not backups:
                 print("✗ 未找到可用的回滚备份", file=sys.stderr)
@@ -336,6 +410,15 @@ def cmd_update(args: argparse.Namespace) -> int:
         if not getattr(args, "apply", False):
             return 0
 
+        lock_info = _running_server_lock(data_root)
+        if lock_info is not None:
+            print(
+                f"✗ 检测到正在运行的 SWOT Web 控制台 (PID {lock_info.get('pid')}，端口 {lock_info.get('port')})。"
+                "请先停止 Web 服务，或直接在网页端触发更新。",
+                file=sys.stderr,
+            )
+            return 1
+
         if not status.get("compatible", True):
             print(f"✗ 环境不兼容：{status.get('compat_error')}", file=sys.stderr)
             return 1
@@ -348,9 +431,11 @@ def cmd_update(args: argparse.Namespace) -> int:
 
         prep = mgr.download_and_prepare(force_check=False)
         target_ver = prep["staged_version"]
-        stage_dir = mgr.staging_root / target_ver
-        zip_path = mgr.downloads_root / f"swot-{target_ver}.zip"
-        payload_dir = safe_extract_zip(zip_path, stage_dir)
+        payload_dir = mgr.staged_payload
+        if payload_dir is None or not payload_dir.is_dir():
+            stage_dir = mgr.staging_root / target_ver
+            zip_path = mgr.downloads_root / f"swot-{target_ver}.zip"
+            payload_dir = safe_extract_zip(zip_path, stage_dir)
 
         backup = create_backup(app_root, mgr.backups_root, current_version=cur_ver, target_version=target_ver, keep=3)
         try:

@@ -9,9 +9,11 @@ import os
 import tempfile
 import threading
 import unittest
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+import urllib.request
 
 from swot_tool.ota import current_version, is_enabled
 from swot_tool.ota.config import (
@@ -23,8 +25,13 @@ from swot_tool.ota.config import (
     validate_github_repo,
     validate_url,
 )
+from swot_tool.ota.downloader import (
+    _SafeAuthRedirectHandler as DlRedirectHandler,
+    _download_headers_for,
+)
 from swot_tool.ota.manifest import (
     OtaError,
+    _SafeAuthRedirectHandler as ManifestRedirectHandler,
     check_min_python,
     compare_semver,
     fetch_latest_release,
@@ -106,7 +113,10 @@ class ConfigAndFlagTests(unittest.TestCase):
             root = Path(tmp)
             default_cfg = load_config(root)
             self.assertEqual(default_cfg.github_repo, DEFAULT_GITHUB_REPO)
-            self.assertFalse(default_cfg.is_configured())
+            self.assertEqual(default_cfg.github_repo, "airspacewrz/SWOT-Downloader")
+            self.assertTrue(default_cfg.is_configured())
+            self.assertFalse(OtaConfig(source_mode="github", github_repo="").is_configured())
+            self.assertFalse(OtaConfig(source_mode="disabled").is_configured())
 
             with mock.patch.dict(os.environ, {"SWOT_OTA_TOKEN": "ghp_secret_test_value"}):
                 self.assertEqual(auth_token(), "ghp_secret_test_value")
@@ -299,6 +309,178 @@ class ManifestAndSourceFetchTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_private_repo_api_asset_urls_and_headers(self) -> None:
+        manifest_api_url = "https://api.github.com/repos/org/priv/releases/assets/101"
+        zip_api_url = "https://api.github.com/repos/org/priv/releases/assets/102"
+        sha_api_url = "https://api.github.com/repos/org/priv/releases/assets/103"
+
+        release_manifest = {
+            "tag_name": "v1.6.0",
+            "prerelease": False,
+            "draft": False,
+            "body": "Private release",
+            "assets": [
+                {
+                    "name": "ota-manifest.json",
+                    "url": manifest_api_url,
+                    "browser_download_url": "https://github.com/org/priv/releases/download/v1.6.0/ota-manifest.json",
+                },
+                {
+                    "name": "swot-console-1.6.0.zip",
+                    "url": zip_api_url,
+                    "browser_download_url": "https://github.com/org/priv/releases/download/v1.6.0/swot-console-1.6.0.zip",
+                },
+            ],
+        }
+        manifest_bytes = json.dumps({
+            "version": "1.6.0",
+            "asset_url": "https://github.com/org/priv/releases/download/v1.6.0/swot-console-1.6.0.zip",
+            "sha256": self.VALID_SHA,
+            "min_python": "3.12",
+        }).encode("utf-8")
+
+        calls: list[tuple[str, dict[str, str]]] = []
+
+        def fetcher_manifest(url: str, hdrs: dict[str, str], _timeout: float) -> bytes:
+            calls.append((url, dict(hdrs)))
+            if url.endswith("/releases/latest"):
+                return json.dumps(release_manifest).encode("utf-8")
+            if url == manifest_api_url:
+                return manifest_bytes
+            raise AssertionError(f"unexpected url: {url}")
+
+        with mock.patch.dict(os.environ, {"SWOT_OTA_TOKEN": "ghp_priv_secret"}):
+            cfg = OtaConfig(source_mode="github", github_repo="org/priv")
+            rel = fetch_latest_release(cfg, fetcher=fetcher_manifest)
+            self.assertEqual(rel.asset_url, zip_api_url)
+            self.assertEqual(calls[1][0], manifest_api_url)
+            self.assertEqual(calls[1][1].get("Accept"), "application/octet-stream")
+            self.assertEqual(calls[1][1].get("Authorization"), "Bearer ghp_priv_secret")
+
+            dl_hdrs = _download_headers_for(zip_api_url)
+            self.assertEqual(dl_hdrs["Accept"], "application/octet-stream")
+            self.assertEqual(dl_hdrs["Authorization"], "Bearer ghp_priv_secret")
+
+            # Fallback .zip + .sha256 pair on private repo also uses API asset URLs
+            release_pair = {
+                "tag_name": "v1.7.0",
+                "prerelease": False,
+                "draft": False,
+                "assets": [
+                    {
+                        "name": "swot-console-1.7.0.zip",
+                        "size": 555,
+                        "url": zip_api_url,
+                        "browser_download_url": "https://github.com/org/priv/releases/download/v1.7.0/swot-console-1.7.0.zip",
+                    },
+                    {
+                        "name": "swot-console-1.7.0.zip.sha256",
+                        "url": sha_api_url,
+                        "browser_download_url": "https://github.com/org/priv/releases/download/v1.7.0/swot-console-1.7.0.zip.sha256",
+                    },
+                ],
+            }
+            pair_calls: list[tuple[str, dict[str, str]]] = []
+
+            def fetcher_pair(url: str, hdrs: dict[str, str], _timeout: float) -> bytes:
+                pair_calls.append((url, dict(hdrs)))
+                if url.endswith("/releases/latest"):
+                    return json.dumps(release_pair).encode("utf-8")
+                if url == sha_api_url:
+                    return f"{self.VALID_SHA}  swot-console-1.7.0.zip\n".encode("utf-8")
+                raise AssertionError(f"unexpected url: {url}")
+
+            rel_pair = fetch_latest_release(cfg, fetcher=fetcher_pair)
+            self.assertEqual(rel_pair.asset_url, zip_api_url)
+            self.assertEqual(pair_calls[1][0], sha_api_url)
+            self.assertEqual(pair_calls[1][1].get("Accept"), "application/octet-stream")
+            self.assertEqual(pair_calls[1][1].get("Authorization"), "Bearer ghp_priv_secret")
+
+    def test_cross_host_redirect_strips_authorization_and_accept(self) -> None:
+        for handler_cls in (ManifestRedirectHandler, DlRedirectHandler):
+            handler = handler_cls()
+            req = urllib.request.Request(
+                "https://api.github.com/repos/org/repo/releases/assets/1",
+                headers={
+                    "Authorization": "Bearer secret_tok",
+                    "Accept": "application/octet-stream",
+                },
+                method="GET",
+            )
+            msg = Message()
+
+            same_host = handler.redirect_request(
+                req, None, 302, "Found", msg, "https://api.github.com/other/path"
+            )
+            self.assertIsNotNone(same_host)
+            self.assertEqual(same_host.get_header("Authorization"), "Bearer secret_tok")
+            self.assertEqual(same_host.get_header("Accept"), "application/octet-stream")
+
+            cross_host = handler.redirect_request(
+                req, None, 302, "Found", msg, "https://objects.githubusercontent.com/signed/blob"
+            )
+            self.assertIsNotNone(cross_host)
+            self.assertFalse(cross_host.has_header("Authorization"))
+            self.assertFalse(cross_host.has_header("Accept"))
+
+    def test_allow_prerelease_picks_highest_semver_and_skips_invalid(self) -> None:
+        releases_payload = [
+            {
+                "tag_name": "v9.0.0",
+                "draft": True,
+                "prerelease": False,
+                "assets": [
+                    {"name": "a.zip", "browser_download_url": "https://example.com/9.zip"},
+                    {"name": "a.zip.sha256", "browser_download_url": "https://example.com/9.sha256"},
+                ],
+            },
+            {
+                "tag_name": "nightly",
+                "draft": False,
+                "prerelease": True,
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.2.0-rc.1",
+                "draft": False,
+                "prerelease": True,
+                "assets": [
+                    {"name": "swot-1.2.0-rc.1.zip", "browser_download_url": "https://github.com/o/r/releases/download/v1.2.0-rc.1/swot-1.2.0-rc.1.zip"},
+                    {"name": "swot-1.2.0-rc.1.zip.sha256", "browser_download_url": "https://github.com/o/r/releases/download/v1.2.0-rc.1/swot-1.2.0-rc.1.zip.sha256"},
+                ],
+            },
+            {
+                "tag_name": "v1.1.0",
+                "draft": False,
+                "prerelease": False,
+                "assets": [
+                    {"name": "swot-1.1.0.zip", "browser_download_url": "https://github.com/o/r/releases/download/v1.1.0/swot-1.1.0.zip"},
+                    {"name": "swot-1.1.0.zip.sha256", "browser_download_url": "https://github.com/o/r/releases/download/v1.1.0/swot-1.1.0.zip.sha256"},
+                ],
+            },
+            {
+                "tag_name": "v1.2.0-rc.2",
+                "draft": False,
+                "prerelease": True,
+                "assets": [
+                    {"name": "swot-1.2.0-rc.2.zip", "browser_download_url": "https://github.com/o/r/releases/download/v1.2.0-rc.2/swot-1.2.0-rc.2.zip"},
+                    {"name": "swot-1.2.0-rc.2.zip.sha256", "browser_download_url": "https://github.com/o/r/releases/download/v1.2.0-rc.2/swot-1.2.0-rc.2.zip.sha256"},
+                ],
+            },
+        ]
+
+        def fetcher(url: str, _hdrs: dict[str, str], _timeout: float) -> bytes:
+            if "/releases?per_page=10" in url:
+                return json.dumps(releases_payload).encode("utf-8")
+            if url.endswith("swot-1.2.0-rc.2.zip.sha256"):
+                return f"{self.VALID_SHA}  swot-1.2.0-rc.2.zip\n".encode("utf-8")
+            raise AssertionError(f"unexpected url: {url}")
+
+        cfg = OtaConfig(source_mode="github", github_repo="o/r", allow_prerelease=True)
+        rel = fetch_latest_release(cfg, fetcher=fetcher)
+        self.assertEqual(rel.version, "1.2.0-rc.2")
+        self.assertTrue(rel.prerelease)
 
 
 if __name__ == "__main__":

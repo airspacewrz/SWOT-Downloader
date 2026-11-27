@@ -2855,6 +2855,10 @@ input[type="checkbox"]:indeterminate { background: var(--accent-soft); border-co
 .ota-sub { font-size: 12px; color: var(--text-3); margin-top: 2px; }
 
 .ota-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 8px 10px;
   border-radius: var(--r-sm);
   font-size: 12.5px;
@@ -2863,6 +2867,9 @@ input[type="checkbox"]:indeterminate { background: var(--accent-soft); border-co
   background: var(--amber-soft);
   color: var(--text-1);
 }
+.ota-alert-msg { flex: 1; min-width: 0; }
+.ota-ack-btn { flex-shrink: 0; }
+.ota-ack-btn[hidden] { display: none; }
 .ota-alert[hidden] { display: none; }
 .ota-alert.is-error {
   border-color: rgba(var(--red-rgb), .45);
