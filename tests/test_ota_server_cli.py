@@ -10,17 +10,19 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 from swot_tool import cli
 from swot_tool.ota.installer import create_backup
+from swot_tool.ota.manager import OtaManager
 from swot_tool.server import create_server
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,27 +147,33 @@ class OtaServerApiTests(unittest.TestCase):
                 self.assertTrue(st["enabled"])
                 self.assertNotIn("secret_should_never_leak", json.dumps(st))
 
-                # 配置更新源（并确保请求中的伪造 token 字段绝不会被持久化或回显）
+                # 配置更新源（校验字符串布尔值精准解析、非法输入返回 400、且伪造 token 字段绝不落盘或回显）
                 c, cfg_res = _http_req(
                     f"{base}/api/ota/config",
                     method="POST",
                     body={
                         "source_mode": "manifest",
                         "manifest_url": f"http://127.0.0.1:{rel_port}/ota-manifest.json",
+                        "auto_check": "false",
+                        "allow_prerelease": "0",
                         "token": "evil_token_must_ignore",
                     },
                 )
                 self.assertEqual(c, 200)
                 self.assertTrue(cfg_res["config"]["configured"])
+                self.assertIs(cfg_res["config"]["auto_check"], False)
+                self.assertIs(cfg_res["config"]["allow_prerelease"], False)
                 self.assertNotIn("evil_token_must_ignore", (app_data / ".ota" / "config.json").read_text(encoding="utf-8"))
 
-                # 非法 URL 应返回 400
-                c_bad, _ = _http_req(
-                    f"{base}/api/ota/config",
-                    method="POST",
-                    body={"source_mode": "manifest", "manifest_url": "http://example.com/ota.json"},
-                )
-                self.assertEqual(c_bad, 400)
+                for bad_patch in (
+                    {"source_mode": "manifest", "manifest_url": "http://example.com/ota.json"},
+                    {"auto_check": "maybe"},
+                    {"check_interval_hours": True},
+                    {"check_interval_hours": None},
+                ):
+                    c_bad, err_bad = _http_req(f"{base}/api/ota/config", method="POST", body=bad_patch)
+                    self.assertEqual(c_bad, 400, msg=f"预期 400，实际 {c_bad}: {bad_patch}")
+                    self.assertIn("error", err_bad)
 
                 # 检查更新
                 c, chk = _http_req(f"{base}/api/ota/check", method="POST", body={})
@@ -196,7 +204,21 @@ class OtaServerApiTests(unittest.TestCase):
                 self.assertEqual(spawned_jobs[0]["action"], "apply")
                 self.assertEqual(spawned_jobs[0]["target_version"], "1.9.0")
 
-                # 测试回滚接口也能识别先前创建的备份
+                # phase == "restarting" 时重复触发 apply / rollback 均须返回 409 ota_busy
+                c_dup_ap, dup_ap_body = _http_req(f"{base}/api/ota/apply", method="POST", body={})
+                self.assertEqual(c_dup_ap, 409)
+                self.assertEqual(dup_ap_body["code"], "ota_busy")
+
+                c_dup_rb, dup_rb_body = _http_req(
+                    f"{base}/api/ota/rollback",
+                    method="POST",
+                    body={"backup_id": ap_body["backup_id"]},
+                )
+                self.assertEqual(c_dup_rb, 409)
+                self.assertEqual(dup_rb_body["code"], "ota_busy")
+
+                # 本测试注入 _shutdown_cb = None 保持模拟服务存活，手动重置状态后继续验证回滚接口
+                srv.state.ota._phase = "idle"  # noqa: SLF001
                 c_rb, rb_body = _http_req(
                     f"{base}/api/ota/rollback",
                     method="POST",
@@ -206,6 +228,168 @@ class OtaServerApiTests(unittest.TestCase):
                 self.assertEqual(rb_body["action"], "rollback")
                 self.assertEqual(spawned_jobs[1]["action"], "rollback")
             finally:
+                srv.state.ota.stop_background_check()
+                srv.state.downloads.shutdown()
+                srv.shutdown()
+                srv.server_close()
+                rel_srv.shutdown()
+                rel_srv.server_close()
+
+    def test_ota_periodic_background_check_and_apply_race_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"SWOT_ENABLE_OTA": "1"}):
+            tmp_path = Path(tmp)
+            zip_bytes, zip_sha = _make_ota_zip(tmp_path / "swot-2.1.0.zip", "2.1.0")
+            state_lock = threading.Lock()
+            manifest_calls = 0
+            fail_manifest = False
+            zip_started = threading.Event()
+            zip_release_gate = threading.Event()
+
+            class GatedReleaseHandler(BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    nonlocal manifest_calls
+                    if self.path == "/ota-manifest.json":
+                        with state_lock:
+                            manifest_calls += 1
+                            should_fail = fail_manifest
+                        if should_fail:
+                            self.send_response(500)
+                            self.end_headers()
+                            return
+                        raw = json.dumps({
+                            "version": "2.1.0",
+                            "asset_url": f"http://127.0.0.1:{self.server.server_address[1]}/swot-2.1.0.zip",
+                            "sha256": zip_sha,
+                            "size_bytes": len(zip_bytes),
+                            "notes": "周期检查与并发竞态测试版",
+                        }).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                    elif self.path == "/swot-2.1.0.zip":
+                        zip_started.set()
+                        zip_release_gate.wait(timeout=10.0)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(len(zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(zip_bytes)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            rel_srv = ThreadingHTTPServer(("127.0.0.1", 0), GatedReleaseHandler)
+            rel_port = rel_srv.server_address[1]
+            rel_thread = threading.Thread(target=rel_srv.serve_forever, daemon=True)
+            rel_thread.start()
+
+            # 1) 验证后台周期检查（含 auto_check=False 等待、update_config 立即唤醒、错误退避重试及安全退出）
+            bg_data = tmp_path / "bg_data"
+            bg_mgr = OtaManager(bg_data, app_root=ROOT)
+            bg_mgr._bg_interval_override = 0.08  # noqa: SLF001
+            bg_mgr._bg_error_backoff_seconds = 0.05  # noqa: SLF001
+            try:
+                bg_mgr.update_config({
+                    "source_mode": "manifest",
+                    "manifest_url": f"http://127.0.0.1:{rel_port}/ota-manifest.json",
+                    "auto_check": False,
+                })
+                bg_mgr.start_background_check()
+                time.sleep(0.18)
+                with state_lock:
+                    self.assertEqual(manifest_calls, 0)
+
+                # 开启 auto_check 应立即唤醒并周期触发多次检查
+                bg_mgr.update_config({"auto_check": True})
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with state_lock:
+                        if manifest_calls >= 2:
+                            break
+                    time.sleep(0.03)
+                with state_lock:
+                    self.assertGreaterEqual(manifest_calls, 2)
+
+                # 短暂失败后按退避间隔恢复继续检查
+                with state_lock:
+                    fail_manifest = True
+                    calls_before_err = manifest_calls
+                time.sleep(0.18)
+                with state_lock:
+                    fail_manifest = False
+                deadline2 = time.monotonic() + 3.0
+                while time.monotonic() < deadline2:
+                    with state_lock:
+                        if manifest_calls >= calls_before_err + 2:
+                            break
+                    time.sleep(0.03)
+                with state_lock:
+                    self.assertGreaterEqual(manifest_calls, calls_before_err + 2)
+            finally:
+                bg_mgr.stop_background_check(timeout=2.0)
+            self.assertIsNone(bg_mgr._bg_thread)  # noqa: SLF001
+
+            # 2) 验证异步 prepare 下载期间对 /apply、/rollback、/check、同步 /prepare 的 409 并发保护
+            app_data = tmp_path / "race_data"
+            srv = create_server("127.0.0.1", 0, data_root=app_data)
+            spawned_jobs: list[dict] = []
+            srv.state.ota._spawn_fn = lambda job, _a, _d: spawned_jobs.append(job)  # noqa: SLF001
+            srv.state.ota._shutdown_cb = None  # noqa: SLF001
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            try:
+                base = f"http://127.0.0.1:{port}"
+                c, _ = _http_req(
+                    f"{base}/api/ota/config",
+                    method="POST",
+                    body={
+                        "source_mode": "manifest",
+                        "manifest_url": f"http://127.0.0.1:{rel_port}/ota-manifest.json",
+                        "auto_check": False,
+                    },
+                )
+                self.assertEqual(c, 200)
+                c, _ = _http_req(f"{base}/api/ota/check", method="POST", body={})
+                self.assertEqual(c, 200)
+
+                c_async, _ = _http_req(f"{base}/api/ota/prepare", method="POST", body={"async": True})
+                self.assertEqual(c_async, 202)
+                self.assertTrue(zip_started.wait(timeout=3.0), "异步下载未按预期开始")
+
+                # 下载尚未放行时，四个互斥端点均必须返回 409 ota_busy
+                for endpoint in ("/api/ota/apply", "/api/ota/rollback", "/api/ota/check", "/api/ota/prepare"):
+                    c_race, body_race = _http_req(f"{base}{endpoint}", method="POST", body={})
+                    self.assertEqual(c_race, 409, msg=f"{endpoint} 竞态下应返回 409，实际 {c_race}")
+                    self.assertEqual(body_race.get("code"), "ota_busy")
+
+                # 放行下载并等待暂存完成，随后允许 apply 返回 202
+                zip_release_gate.set()
+                ready_deadline = time.monotonic() + 5.0
+                last_st: dict = {}
+                while time.monotonic() < ready_deadline:
+                    _, last_st = _http_req(f"{base}/api/ota/status")
+                    if last_st.get("ready_to_install") and last_st.get("phase") == "ready_to_install":
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(last_st.get("ready_to_install"), msg=f"下载完成后状态未就绪: {last_st}")
+
+                c_ap, ap_body = _http_req(f"{base}/api/ota/apply", method="POST", body={})
+                self.assertEqual(c_ap, 202)
+                self.assertEqual(ap_body["target_version"], "2.1.0")
+                self.assertEqual(len(spawned_jobs), 1)
+            finally:
+                zip_release_gate.set()
+                dl_t = srv.state.ota._download_thread  # noqa: SLF001
+                if dl_t is not None and dl_t.is_alive():
+                    dl_t.join(timeout=3.0)
+                srv.state.ota.stop_background_check()
                 srv.state.downloads.shutdown()
                 srv.shutdown()
                 srv.server_close()

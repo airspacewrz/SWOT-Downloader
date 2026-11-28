@@ -19,8 +19,10 @@ from swot_tool.ota import current_version, is_enabled
 from swot_tool.ota.config import (
     DEFAULT_GITHUB_REPO,
     OtaConfig,
+    _normalize_config,
     auth_token,
     load_config,
+    parse_bool,
     save_config,
     validate_github_repo,
     validate_url,
@@ -138,6 +140,29 @@ class ConfigAndFlagTests(unittest.TestCase):
             reloaded = load_config(root)
             self.assertEqual(reloaded.github_repo, "owner/repo")
             self.assertEqual(reloaded.check_interval_hours, 12)
+
+    def test_parse_bool_and_normalize_config(self) -> None:
+        for val in (True, 1, "true", "TRUE", "1", "yes", "on"):
+            self.assertIs(parse_bool(val), True)
+        for val in (False, 0, "false", "FALSE", "0", "no", "off"):
+            self.assertIs(parse_bool(val), False)
+        for bad in ("maybe", "", None, 2, [], {}):
+            with self.assertRaises(ValueError):
+                parse_bool(bad, field_name="auto_check")
+
+        cfg = _normalize_config({
+            "source_mode": "github",
+            "github_repo": "owner/repo",
+            "auto_check": "false",
+            "allow_prerelease": "0",
+        })
+        self.assertIs(cfg.auto_check, False)
+        self.assertIs(cfg.allow_prerelease, False)
+
+        # 非法字符串应回退到默认值而非按非空串误判为 True
+        cfg_fallback = _normalize_config({"auto_check": "maybe", "allow_prerelease": "invalid"})
+        self.assertIs(cfg_fallback.auto_check, True)
+        self.assertIs(cfg_fallback.allow_prerelease, False)
 
 
 class ManifestAndSourceFetchTests(unittest.TestCase):

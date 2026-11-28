@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import current_version, is_enabled
-from .config import OtaConfig, load_config, ota_dir, save_config
+from .config import OtaConfig, load_config, ota_dir, parse_bool, save_config
 from .downloader import download_and_verify
 from .installer import (
     create_backup,
@@ -55,7 +55,13 @@ class OtaManager:
         self._shutdown_cb: Callable[[], None] | None = None
         self._github_api_base = GITHUB_API_BASE
         self._bg_started = False
+        self._bg_stop = threading.Event()
+        self._bg_wakeup = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+        self._bg_interval_override: float | None = None
+        self._bg_error_backoff_seconds: float = 900.0
         self._download_thread: threading.Thread | None = None
+        self._downloading_in_progress = False
 
         self._phase = "idle"
         self._latest_release: ReleaseInfo | None = None
@@ -71,6 +77,20 @@ class OtaManager:
         self._state_mtime_ns = -1
 
         self._load_persisted_result()
+
+    def _is_download_active_locked(self) -> bool:
+        """判断当前是否存在正在执行或即将执行的更新包下载/解压任务（需持有 _lock）。"""
+        return (
+            self._downloading_in_progress
+            or self._phase == "downloading"
+            or (self._download_thread is not None and self._download_thread.is_alive())
+        )
+
+    def _interval_seconds(self, cfg: OtaConfig) -> float:
+        """返回自动检查周期对应的秒数（支持测试注入短周期）。"""
+        if self._bg_interval_override is not None:
+            return max(0.01, float(self._bg_interval_override))
+        return float(max(1, cfg.check_interval_hours) * 3600)
 
     @property
     def work_dir(self) -> Path:
@@ -204,15 +224,44 @@ class OtaManager:
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         """更新 OTA 配置并持久化，明确忽略任何伪造凭据字段。"""
+        if not isinstance(patch, dict):
+            raise ValueError("配置参数必须是 JSON 对象")
         with self._lock:
             cur = load_config(self.data_root)
+            auto_check = (
+                parse_bool(patch["auto_check"], field_name="auto_check")
+                if "auto_check" in patch
+                else cur.auto_check
+            )
+            allow_prerelease = (
+                parse_bool(patch["allow_prerelease"], field_name="allow_prerelease")
+                if "allow_prerelease" in patch
+                else cur.allow_prerelease
+            )
+            if "check_interval_hours" in patch:
+                raw_interval = patch["check_interval_hours"]
+                if isinstance(raw_interval, bool) or raw_interval is None:
+                    raise ValueError("check_interval_hours 必须是整数")
+                try:
+                    interval = int(raw_interval)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("check_interval_hours 必须是整数") from exc
+            else:
+                interval = cur.check_interval_hours
+
+            def _opt_str(key: str, default: str) -> str:
+                if key not in patch:
+                    return default
+                val = patch[key]
+                return "" if val is None else str(val)
+
             updated = OtaConfig(
-                source_mode=str(patch.get("source_mode", cur.source_mode)),
-                github_repo=str(patch.get("github_repo", cur.github_repo)),
-                manifest_url=str(patch.get("manifest_url", cur.manifest_url)),
-                auto_check=bool(patch.get("auto_check", cur.auto_check)),
-                allow_prerelease=bool(patch.get("allow_prerelease", cur.allow_prerelease)),
-                check_interval_hours=int(patch.get("check_interval_hours", cur.check_interval_hours)),
+                source_mode=_opt_str("source_mode", cur.source_mode),
+                github_repo=_opt_str("github_repo", cur.github_repo),
+                manifest_url=_opt_str("manifest_url", cur.manifest_url),
+                auto_check=auto_check,
+                allow_prerelease=allow_prerelease,
+                check_interval_hours=interval,
                 last_check_at=cur.last_check_at,
             )
             saved = save_config(self.data_root, updated)
@@ -231,34 +280,74 @@ class OtaManager:
                 self._last_error = ""
                 self._compatible = True
                 self._compat_error = ""
+        self._bg_wakeup.set()
         self._emit_status()
         return self.status()
 
+    def _wait_bg(self, timeout: float) -> bool:
+        """等待指定秒数，若收到唤醒或停止信号立即返回；返回 True 表示应退出后台循环。"""
+        if self._bg_stop.is_set():
+            return True
+        self._bg_wakeup.wait(timeout=max(0.01, timeout))
+        self._bg_wakeup.clear()
+        return self._bg_stop.is_set()
+
     def start_background_check(self) -> None:
-        """在服务启动后按配置静默发起一次后台更新检查；未配置时零外联请求。"""
+        """按 check_interval_hours 周期后台静默检查更新；未配置或禁用时不发起外联请求。"""
         if not is_enabled():
             return
         with self._lock:
             if self._bg_started:
                 return
             self._bg_started = True
-        cfg = load_config(self.data_root)
-        if not cfg.auto_check or not cfg.is_configured():
-            return
-        if cfg.last_check_at > 0 and (time.time() - cfg.last_check_at) < cfg.check_interval_hours * 3600:
-            return
+            self._bg_stop.clear()
+            self._bg_wakeup.clear()
 
-        def _worker() -> None:
-            try:
-                self.check_for_updates(force=True)
-            except Exception:
-                # 启动后台检查失败（如离线无网）必须静默，不能干扰正常业务启动
-                pass
+            def _loop() -> None:
+                while not self._bg_stop.is_set():
+                    if not is_enabled():
+                        self._wait_bg(60.0)
+                        continue
+                    cfg = load_config(self.data_root)
+                    interval_sec = self._interval_seconds(cfg)
+                    if not cfg.auto_check or not cfg.is_configured():
+                        self._wait_bg(min(3600.0, max(0.05, interval_sec)))
+                        continue
+                    now = time.time()
+                    if cfg.last_check_at > 0 and (now - cfg.last_check_at) < interval_sec:
+                        remaining = interval_sec - (now - cfg.last_check_at)
+                        self._wait_bg(max(0.01, remaining))
+                        continue
+                    with self._lock:
+                        busy = self._phase in {"checking", "downloading", "restarting"} or self._is_download_active_locked()
+                    if busy:
+                        self._wait_bg(min(60.0, max(0.02, interval_sec)))
+                        continue
+                    try:
+                        self.check_for_updates(force=False)
+                    except Exception:
+                        # 后台周期检查失败（如离线无网）按退避间隔静默重试
+                        backoff = min(interval_sec, max(0.01, float(self._bg_error_backoff_seconds)))
+                        self._wait_bg(backoff)
 
-        t = threading.Thread(target=_worker, name="ota-bg-check", daemon=True)
-        t.start()
+            t = threading.Thread(target=_loop, name="ota-bg-check", daemon=True)
+            self._bg_thread = t
+            t.start()
 
-    def check_for_updates(self, *, force: bool = True) -> dict[str, Any]:
+    def stop_background_check(self, timeout: float = 2.0) -> None:
+        """停止后台周期检查线程并等待其退出。"""
+        with self._lock:
+            thread = self._bg_thread
+            self._bg_stop.set()
+            self._bg_wakeup.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._lock:
+            if self._bg_thread is thread and (thread is None or not thread.is_alive()):
+                self._bg_thread = None
+                self._bg_started = False
+
+    def check_for_updates(self, *, force: bool = True, _allow_during_prepare: bool = False) -> dict[str, Any]:
         """检查远端最新版本元数据。"""
         if not is_enabled():
             raise OtaError("OTA 更新功能未启用", code="ota_disabled")
@@ -267,10 +356,14 @@ class OtaManager:
             raise OtaError("尚未配置更新源（GitHub 仓库或自定义 Manifest 地址）", code="not_configured")
 
         if not force and cfg.last_check_at > 0:
-            if (time.time() - cfg.last_check_at) < cfg.check_interval_hours * 3600 and self._latest_release is not None:
+            if (time.time() - cfg.last_check_at) < self._interval_seconds(cfg):
                 return self.status()
 
         with self._lock:
+            if not _allow_during_prepare and (
+                self._phase in {"downloading", "restarting"} or self._is_download_active_locked()
+            ):
+                raise OtaError("更新正在下载或重启中，请稍后再检查更新", code="ota_busy")
             self._phase = "checking"
             self._last_error = ""
         self._emit_status()
@@ -340,92 +433,121 @@ class OtaManager:
         self._emit_status()
         return self.status()
 
-    def download_and_prepare(self, *, force_check: bool = False) -> dict[str, Any]:
+    def download_and_prepare(
+        self,
+        *,
+        force_check: bool = False,
+        _from_async_worker: bool = False,
+    ) -> dict[str, Any]:
         """下载最新更新包，校验 SHA-256 并安全解压到暂存目录。"""
         if not is_enabled():
             raise OtaError("OTA 更新功能未启用", code="ota_disabled")
 
         with self._lock:
+            if self._phase == "restarting":
+                raise OtaError("服务正在重启中，无法下载更新包", code="ota_busy")
+            if (
+                self._downloading_in_progress
+                or self._phase == "downloading"
+                or (
+                    not _from_async_worker
+                    and self._download_thread is not None
+                    and self._download_thread.is_alive()
+                )
+            ):
+                raise OtaError("更新包正在下载校验中，请勿重复发起", code="ota_busy")
+            self._downloading_in_progress = True
             rel = self._latest_release
-        if rel is None or force_check:
-            self.check_for_updates(force=True)
-            with self._lock:
-                rel = self._latest_release
-
-        if rel is None:
-            raise OtaError("未能获取发行版信息", code="not_found")
-        if not is_newer_version(rel.version, current_version()):
-            raise OtaError(f"当前版本 v{current_version()} 已是最新，无需下载", code="already_latest")
-
-        compat, compat_msg = check_min_python(rel.min_python)
-        if not compat:
-            with self._lock:
-                self._phase = "error"
-                self._last_error = compat_msg
-                self._compatible = False
-                self._compat_error = compat_msg
-            self._emit_status()
-            raise OtaError(compat_msg, code="python_too_old")
-
-        with self._lock:
-            self._phase = "downloading"
-            self._last_error = ""
-            self._downloaded_bytes = 0
-            self._total_bytes = int(rel.size_bytes or 0)
-        self._emit_status()
-
-        last_emit = [0.0]
-
-        def _on_progress(dl: int, total: int) -> None:
-            with self._lock:
-                self._downloaded_bytes = dl
-                self._total_bytes = total
-            now = time.monotonic()
-            if now - last_emit[0] >= 0.25 or (total > 0 and dl >= total):
-                last_emit[0] = now
-                self._emit_status()
 
         try:
-            zip_path = download_and_verify(rel, self.downloads_root, on_progress=_on_progress)
-            stage_dir = self.staging_root / rel.version
-            payload_dir = safe_extract_zip(zip_path, stage_dir)
-        except OtaError as exc:
-            with self._lock:
-                self._phase = "error"
-                self._last_error = str(exc)
-            self._emit_status()
-            raise
+            if rel is None or force_check:
+                self.check_for_updates(force=True, _allow_during_prepare=True)
+                with self._lock:
+                    rel = self._latest_release
 
-        with self._lock:
-            self._staged_zip = zip_path
-            self._staged_payload = payload_dir
-            self._staged_version = rel.version
-            self._downloaded_bytes = zip_path.stat().st_size
-            self._total_bytes = self._downloaded_bytes
-            self._phase = "ready_to_install"
-            self._last_error = ""
-        self._emit_status()
-        return self.status()
+            if rel is None:
+                raise OtaError("未能获取发行版信息", code="not_found")
+            if not is_newer_version(rel.version, current_version()):
+                raise OtaError(f"当前版本 v{current_version()} 已是最新，无需下载", code="already_latest")
+
+            compat, compat_msg = check_min_python(rel.min_python)
+            if not compat:
+                with self._lock:
+                    self._phase = "error"
+                    self._last_error = compat_msg
+                    self._compatible = False
+                    self._compat_error = compat_msg
+                self._emit_status()
+                raise OtaError(compat_msg, code="python_too_old")
+
+            with self._lock:
+                self._phase = "downloading"
+                self._last_error = ""
+                self._downloaded_bytes = 0
+                self._total_bytes = int(rel.size_bytes or 0)
+            self._emit_status()
+
+            last_emit = [0.0]
+
+            def _on_progress(dl: int, total: int) -> None:
+                with self._lock:
+                    self._downloaded_bytes = dl
+                    self._total_bytes = total
+                now = time.monotonic()
+                if now - last_emit[0] >= 0.25 or (total > 0 and dl >= total):
+                    last_emit[0] = now
+                    self._emit_status()
+
+            try:
+                zip_path = download_and_verify(rel, self.downloads_root, on_progress=_on_progress)
+                stage_dir = self.staging_root / rel.version
+                payload_dir = safe_extract_zip(zip_path, stage_dir)
+            except OtaError as exc:
+                with self._lock:
+                    self._phase = "error"
+                    self._last_error = str(exc)
+                    self._downloading_in_progress = False
+                    if self._download_thread is threading.current_thread():
+                        self._download_thread = None
+                self._emit_status()
+                raise
+
+            with self._lock:
+                self._staged_zip = zip_path
+                self._staged_payload = payload_dir
+                self._staged_version = rel.version
+                self._downloaded_bytes = zip_path.stat().st_size
+                self._total_bytes = self._downloaded_bytes
+                self._phase = "ready_to_install"
+                self._last_error = ""
+                self._downloading_in_progress = False
+                if self._download_thread is threading.current_thread():
+                    self._download_thread = None
+            self._emit_status()
+            return self.status()
+        finally:
+            with self._lock:
+                self._downloading_in_progress = False
+                if self._download_thread is threading.current_thread():
+                    self._download_thread = None
 
     def start_prepare_async(self) -> dict[str, Any]:
         """在后台线程启动下载与暂存验证，通过 SSE 推送进度。"""
-        with self._lock:
-            if self._download_thread is not None and self._download_thread.is_alive():
-                return self.status()
-            if self._phase == "downloading":
-                return self.status()
-
         def _worker() -> None:
             try:
-                self.download_and_prepare(force_check=False)
+                self.download_and_prepare(force_check=False, _from_async_worker=True)
             except Exception:
                 # 异常已在 download_and_prepare 中记录到 _last_error 并推送 SSE
                 pass
 
-        t = threading.Thread(target=_worker, name="ota-prepare", daemon=True)
         with self._lock:
+            if self._phase == "restarting":
+                raise OtaError("服务正在重启中，无法启动下载", code="ota_busy")
+            if self._is_download_active_locked():
+                return self.status()
+            t = threading.Thread(target=_worker, name="ota-prepare", daemon=True)
             self._download_thread = t
-        t.start()
+            t.start()
         return self.status()
 
     def _guard_or_pause_downloads(self, pause_downloads: bool) -> int:
@@ -478,6 +600,10 @@ class OtaManager:
             raise OtaError("OTA 更新功能未启用", code="ota_disabled")
 
         with self._lock:
+            if self._phase == "restarting":
+                raise OtaError("更新正在安装重启中，请勿重复触发", code="ota_busy")
+            if self._is_download_active_locked():
+                raise OtaError("更新包正在下载或解压校验中，请等待完成后再安装", code="ota_busy")
             payload = self._staged_payload
             target_ver = self._staged_version
             if payload is None or not payload.is_dir() or not target_ver:
@@ -536,6 +662,10 @@ class OtaManager:
             raise OtaError("OTA 更新功能未启用", code="ota_disabled")
 
         with self._lock:
+            if self._phase == "restarting":
+                raise OtaError("服务正在重启中，请勿重复触发回滚", code="ota_busy")
+            if self._is_download_active_locked():
+                raise OtaError("更新包正在下载或解压校验中，请等待完成后再执行回滚", code="ota_busy")
             backups = list_backups(self.backups_root)
             if not backups:
                 raise OtaError("暂无可用的本地回滚备份", code="backup_not_found")

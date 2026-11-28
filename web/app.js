@@ -4930,7 +4930,7 @@ function renderOtaUI() {
   }
   wrap.hidden = false;
 
-  const verTxt = `v${st.version || "1.0.0"}`;
+  const verTxt = st.version ? `v${st.version}` : "v—";
   if ($("#otaChipVer")) $("#otaChipVer").textContent = verTxt;
   if ($("#otaPopTitle")) $("#otaPopTitle").textContent = `SWOT 控制台 ${verTxt}`;
 

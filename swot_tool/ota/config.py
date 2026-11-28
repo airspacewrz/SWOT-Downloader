@@ -95,6 +95,21 @@ def validate_github_repo(repo: str, *, allow_empty: bool = False) -> str:
     return cleaned
 
 
+def parse_bool(value: Any, *, field_name: str = "value") -> bool:
+    """严格解析布尔值（拒绝任意非空字符串被误判为 True）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+        if lowered in {"false", "0", "no", "off"}:
+            return False
+    raise ValueError(f"{field_name} 必须是布尔值")
+
+
 def _normalize_config(raw: dict[str, Any]) -> OtaConfig:
     """从原始字典安全构造并规范化 OtaConfig。"""
     mode = str(raw.get("source_mode") or "github").strip().lower()
@@ -129,12 +144,21 @@ def _normalize_config(raw: dict[str, Any]) -> OtaConfig:
     except (TypeError, ValueError):
         last_check = 0.0
 
+    try:
+        auto_check = parse_bool(raw.get("auto_check", True), field_name="auto_check")
+    except ValueError:
+        auto_check = True
+    try:
+        allow_prerelease = parse_bool(raw.get("allow_prerelease", False), field_name="allow_prerelease")
+    except ValueError:
+        allow_prerelease = False
+
     return OtaConfig(
         source_mode=mode,
         github_repo=github_repo,
         manifest_url=manifest_url,
-        auto_check=bool(raw.get("auto_check", True)),
-        allow_prerelease=bool(raw.get("allow_prerelease", False)),
+        auto_check=auto_check,
+        allow_prerelease=allow_prerelease,
         check_interval_hours=interval,
         last_check_at=last_check,
     )
@@ -210,6 +234,7 @@ __all__ = [
     "config_path",
     "load_config",
     "ota_dir",
+    "parse_bool",
     "save_config",
     "validate_github_repo",
     "validate_url",

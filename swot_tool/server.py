@@ -738,6 +738,8 @@ class Handler(BaseHTTPRequestHandler):
                     },
                     409,
                 )
+            elif exc.code == "ota_busy":
+                self._send_json({"error": str(exc), "code": exc.code}, 409)
             elif exc.code == "ota_disabled":
                 self._send_json({"error": str(exc), "code": exc.code}, 404)
             elif exc.code in {
@@ -841,6 +843,7 @@ def serve(
     except KeyboardInterrupt:
         print("\n正在停止…")
     finally:
+        httpd.state.ota.stop_background_check()  # type: ignore[attr-defined]
         httpd.state.downloads.shutdown()  # type: ignore[attr-defined]
         httpd.shutdown()
         httpd.server_close()
