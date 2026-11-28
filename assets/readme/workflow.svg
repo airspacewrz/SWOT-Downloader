@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="240" viewBox="0 0 1200 240"
+     role="img" aria-labelledby="wf-title wf-desc">
+  <title id="wf-title">SWOT Downloader 三步使用流程</title>
+  <desc id="wf-desc">从选区与检索、覆盖矩阵预览到批量断点下载的三步工作流程卡片。</desc>
+
+  <defs>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#4FD6C8"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="240" rx="16" fill="#0A0F14"/>
+  <rect x="1" y="1" width="1198" height="238" rx="15" fill="none" stroke="#24323F" stroke-width="1"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <!-- Step 01 -->
+    <g transform="translate(36 32)">
+      <rect width="348" height="176" rx="10" fill="#111922" stroke="#24323F" stroke-width="1"/>
+      <rect x="24" y="24" width="118" height="28" rx="5" fill="#16202B" stroke="#4FD6C8" stroke-opacity="0.4" stroke-width="1"/>
+      <text x="83" y="44" fill="#4FD6C8" font-size="18" font-weight="600" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">01 SEARCH</text>
+      <text x="24" y="92" fill="#E6EDF3" font-size="24" font-weight="700">选区与检索</text>
+      <text x="24" y="128" fill="#93A4B3" font-size="19">内置流域 / 导入 KML · GeoJSON</text>
+      <text x="24" y="156" fill="#7A8B9A" font-size="19">地图框选，按时间与数据集检索</text>
+    </g>
+
+    <line x1="392" y1="120" x2="418" y2="120" stroke="#4FD6C8" stroke-width="2.5" marker-end="url(#arrow-cyan)"/>
+
+    <!-- Step 02 -->
+    <g transform="translate(426 32)">
+      <rect width="348" height="176" rx="10" fill="#111922" stroke="#24323F" stroke-width="1"/>
+      <rect x="24" y="24" width="118" height="28" rx="5" fill="#16202B" stroke="#4FD6C8" stroke-opacity="0.4" stroke-width="1"/>
+      <text x="83" y="44" fill="#4FD6C8" font-size="18" font-weight="600" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">02 MATRIX</text>
+      <text x="24" y="92" fill="#E6EDF3" font-size="24" font-weight="700">覆盖矩阵预览</text>
+      <text x="24" y="128" fill="#93A4B3" font-size="19">Pass × 21 天周期查看覆盖分布</text>
+      <text x="24" y="156" fill="#7A8B9A" font-size="19">点击格子或轨道足迹一键勾选</text>
+    </g>
+
+    <line x1="782" y1="120" x2="808" y2="120" stroke="#4FD6C8" stroke-width="2.5" marker-end="url(#arrow-cyan)"/>
+
+    <!-- Step 03 -->
+    <g transform="translate(816 32)">
+      <rect width="348" height="176" rx="10" fill="#111922" stroke="#24323F" stroke-width="1"/>
+      <rect x="24" y="24" width="118" height="28" rx="5" fill="#16202B" stroke="#F0A93B" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="83" y="44" fill="#F0A93B" font-size="18" font-weight="600" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">03 QUEUE</text>
+      <text x="24" y="92" fill="#E6EDF3" font-size="24" font-weight="700">批量断点下载</text>
+      <text x="24" y="128" fill="#93A4B3" font-size="19">多线程队列控制、暂停与续传</text>
+      <text x="24" y="156" fill="#7A8B9A" font-size="19">异常退出后重启自动恢复任务</text>
+    </g>
+  </g>
+</svg>
